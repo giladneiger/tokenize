@@ -12,6 +12,12 @@
 
 ## Architectural Decisions
 
+### Decision 0: Python for the CLI (not Go, Rust, or Node)
+
+**Why:** The benchmark tool's core job is orchestrating subprocesses (AI coding tools), parsing text output, and computing numeric metrics. Python excels here: subprocess handling is mature, regex parsing is idiomatic, and the ecosystem (Click, rich, PyYAML, pytest) provides exactly the right building blocks. The tool is not performance-sensitive — it spends nearly all wall-clock time waiting for AI tools to finish, not crunching data. Python also matches the target audience: developers benchmarking AI coding tools are overwhelmingly already in Python-heavy environments.
+
+**Trade-off:** Slower startup than Go/Rust binaries, but irrelevant given the tool's usage pattern (runs take minutes, not milliseconds). Distribution via pip is also well-understood by the target audience.
+
 ### Decision 1: SQLite for storage (not flat JSON/YAML files)
 
 **Why:** Run data is inherently relational — runs belong to suites, have associated metrics, reference tools. SQLite gives us queryable aggregation (AVG, SUM, GROUP BY for scorecards), ACID guarantees, concurrent-read support, and zero external dependencies (Python stdlib). Flat files would require hand-rolling queries and risk corruption on concurrent writes.
@@ -4016,32 +4022,42 @@ git commit -m "feat: add end-to-end integration tests covering automated and man
 
 ---
 
-## Task 11: Final Polish — Help Text, Entry Point Verification, and Test Coverage
+## Task 11: Final Verification — Entry Points, Full Test Suite, Coverage Gate
 
-**Step 1: Verify the CLI entry point works via python -m**
+**Files:**
+- None created or modified (verification-only task)
+
+**Step 1: Re-install the project in editable mode**
+
+Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && python3 -m pip install -e ".[dev]"`
+Expected: Successful installation with no errors
+
+**Step 2: Verify the CLI entry point works via python -m**
 
 Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && python3 -m tokenize_cli --help`
-Expected: Help text with available commands (suite, run, report, parsers)
+Expected: Help text listing commands: suite, run, report, parsers
 
-**Step 2: Verify the installed entry point works**
+**Step 3: Verify the installed entry point works**
 
-Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && pip install -e ".[dev]" && tokenize-bench --help`
-Expected: Same help text
+Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && tokenize-bench --help`
+Expected: Same help text as Step 2
 
-**Step 3: Run full test suite with coverage**
+**Step 4: Run the full test suite with coverage**
 
 Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && python3 -m pytest tests/ -v --cov=tokenize_cli --cov-report=term-missing`
-Expected: All tests pass, coverage > 80%
+Expected: All tests PASS, coverage > 80%. The prior 10 tasks provide tests for every module (models, db, parsers, suite, metrics, runner, report, cli, integration), so coverage should comfortably exceed this threshold. If any test fails, investigate and fix the root cause in the relevant module before proceeding — do not add workaround tests.
 
-**Step 4: Fix any coverage gaps**
+**Step 5: Verify subcommand help text is descriptive**
 
-If coverage is below 80%, add targeted tests for uncovered paths.
-
-**Step 5: Final commit**
-
-Only commit if changes were made in Step 4:
+Run each of these commands and verify each prints meaningful help text (not just "No help text available"):
 
 ```bash
-git add src/ tests/
-git commit -m "chore: finalize project setup and verify full test coverage"
+cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli
+tokenize-bench suite --help
+tokenize-bench run --help
+tokenize-bench report --help
+tokenize-bench parsers --help
 ```
+Expected: Each prints a description and its sub-commands
+
+Note: No commit is expected from this task — it is verification only. If any step fails, fix the issue in the relevant source file, add a test if the failure reveals an untested path, and commit the fix with a descriptive message referencing the failing verification step.
