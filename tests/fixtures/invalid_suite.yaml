@@ -1,0 +1,4 @@
+name: bad-suite
+# Missing required 'description' field
+repo_url: https://github.com/example/repo
+tasks: "not a list"

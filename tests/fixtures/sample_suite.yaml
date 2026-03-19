@@ -1,0 +1,30 @@
+name: python-backend-suite
+description: Backend coding tasks for Python APIs
+repo_url: https://github.com/example/backend-repo
+
+tasks:
+  - id: add-health-endpoint
+    description: Add a /health GET endpoint that returns 200
+    spec: |
+      Add a /health endpoint to the Flask app that returns
+      {"status": "ok"} with a 200 status code.
+    validation_checks:
+      - name: unit-tests
+        command: pytest tests/test_health.py -v
+        timeout_seconds: 60
+      - name: build
+        command: python -m py_compile app.py
+    tool_commands:
+      claude-code: "claude -p {spec} --output-format text"
+      aider: "aider --message {spec}"
+
+  - id: add-user-model
+    description: Create a User SQLAlchemy model
+    spec: |
+      Create a User model with id, username, email fields.
+      Add a migration script.
+    validation_checks:
+      - name: unit-tests
+        command: pytest tests/test_models.py -v
+    tool_commands:
+      claude-code: "claude -p {spec} --output-format text"

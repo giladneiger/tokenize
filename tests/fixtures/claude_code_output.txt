@@ -1,0 +1,6 @@
+Some task output here...
+Working on the implementation...
+
+Total cost:            $1.23
+Total input tokens:    150,000
+Total output tokens:   45,000
