@@ -76,6 +76,12 @@
 
 **Why:** A task with zero validation checks has no measured performance. Returning `0.0` (the prior behavior) would falsely label it as "completely failed," polluting scorecards and comparisons. Returning `None` makes the semantics explicit: "performance was not measured." The metrics engine and scorecard skip `None` completion scores when averaging, and the report displays "N/A" for unmeasured performance.
 
+### Decision 14: Suite-level execution via `run execute-suite` (not just per-task `run execute`)
+
+**Why:** The user explicitly asked for *automatic* measurement. Requiring a separate `run execute` invocation for each task in a suite is semi-manual and tedious — it defeats the purpose of a benchmarking tool. `run execute-suite` iterates all tasks in a suite for a given tool, executing each one, recording results, and printing a summary. Tasks that lack a `tool_commands` entry for the given tool are skipped with a warning rather than causing the entire run to abort. Per-task errors (timeouts, parse failures) are reported but do not halt the suite run — this is essential because real benchmarking suites may have dozens of tasks and one flaky task should not invalidate the rest.
+
+**Trade-off:** `execute-suite` does not support per-task `--phase` overrides (phase data is inherently manual and task-specific). Users who need phase data should use `run execute` for individual tasks or add phase data after the fact via `run record`.
+
 ---
 
 ## Project Structure
@@ -2920,7 +2926,7 @@ def format_comparison_report(
         ("Avg Total Tokens", lambda s: f"{s.avg_total_tokens:,.0f}"),
         ("Avg Completion Score", lambda s: _fmt_optional_pct(s.avg_completion_score)),
         ("Avg Tokens/LOC", lambda s: f"{s.avg_tokens_per_loc:,.1f}"),
-        ("Avg Efficiency Score", lambda s: _fmt_optional_pct(s.avg_efficiency_score)),
+        ("Avg Efficiency Score", lambda s: f"{s.avg_efficiency_score:.2f}" if s.avg_efficiency_score is not None else "N/A"),
         ("Avg Cost", lambda s: f"${s.avg_cost:.2f}"),
         ("Fix-Loop Overhead", lambda s: _fmt_optional_pct(s.avg_fix_loop_overhead)),
         ("Planning/Exec Ratio", lambda s: _fmt_optional_pct(s.avg_planning_to_execution_ratio)),
@@ -2950,7 +2956,7 @@ git commit -m "feat: add report generation with JSON and rich table formats"
 
 ---
 
-## Task 9: CLI Entry Point — Suite, Run, Report, and Parsers Commands
+## Task 9: CLI Entry Point — Suite, Run (execute, execute-suite, record, list), Report, and Parsers Commands
 
 **Files:**
 - Create: `src/tokenize_cli/cli.py`
@@ -2960,9 +2966,10 @@ Note: `tests/conftest.py` was created in Task 1 with shared fixtures (`cli_runne
 
 **Step 1: Write failing tests for the CLI**
 
-The CLI has two run recording paths:
-1. `run execute` — the automated path: invokes the tool, parses tokens, runs validation, counts LOC, records everything.
-2. `run record` — the manual path: accepts token data from logs or direct input, with optional validation results.
+The CLI has three run recording paths:
+1. `run execute-suite` — the primary automation path: runs ALL tasks in a suite for a given tool, records each one.
+2. `run execute` — the single-task automated path: invokes the tool on one task, parses tokens, runs validation, counts LOC, records everything.
+3. `run record` — the manual path: accepts token data from logs or direct input, with optional validation results.
 
 ```python
 # tests/test_cli.py
@@ -3152,6 +3159,115 @@ class TestRunExecute:
         # Validation should have run
         assert len(runs[0].validation_results) == 1
         assert runs[0].validation_results[0].passed is True
+
+
+class TestRunExecuteSuite:
+    def test_execute_suite_runs_all_tasks(self, cli_runner: CliRunner, tmp_path: Path):
+        """Test that execute-suite runs every task in the suite for a given tool."""
+        db_path = tmp_path / "test.db"
+        suite_file = tmp_path / "suite.yaml"
+        suite_file.write_text(
+            "name: multi-task-suite\n"
+            "description: Suite with multiple tasks\n"
+            "repo_url: https://github.com/example/repo\n"
+            "tasks:\n"
+            "  - id: task-a\n"
+            "    description: First task\n"
+            "    spec: Do thing A\n"
+            "    validation_checks:\n"
+            "      - name: check-a\n"
+            "        command: 'true'\n"
+            "        timeout_seconds: 10\n"
+            "    tool_commands:\n"
+            "      fake-tool: \"echo 'Total input tokens: 3,000' && echo 'Total output tokens: 1,000'\"\n"
+            "  - id: task-b\n"
+            "    description: Second task\n"
+            "    spec: Do thing B\n"
+            "    validation_checks:\n"
+            "      - name: check-b\n"
+            "        command: 'true'\n"
+            "        timeout_seconds: 10\n"
+            "    tool_commands:\n"
+            "      fake-tool: \"echo 'Total input tokens: 7,000' && echo 'Total output tokens: 4,000'\"\n"
+        )
+
+        # Initialize a git repo
+        import subprocess
+        subprocess.run(["git", "init"], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, capture_output=True)
+        (tmp_path / "dummy.py").write_text("initial\n")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, capture_output=True)
+
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "execute-suite",
+                "--db", str(db_path),
+                "--suite-file", str(suite_file),
+                "--tool", "fake-tool",
+                "--repo", str(tmp_path),
+                "--parser", "claude-code",
+            ],
+        )
+        assert result.exit_code == 0, f"Failed: {result.output}"
+
+        db = Database(db_path)
+        runs = db.list_runs()
+        assert len(runs) == 2
+        task_ids = {r.task_id for r in runs}
+        assert task_ids == {"task-a", "task-b"}
+
+    def test_execute_suite_skips_tasks_without_tool_command(self, cli_runner: CliRunner, tmp_path: Path):
+        """Tasks without a command for the given tool are skipped with a warning."""
+        db_path = tmp_path / "test.db"
+        suite_file = tmp_path / "suite.yaml"
+        suite_file.write_text(
+            "name: mixed-suite\n"
+            "description: Suite with mixed tool support\n"
+            "repo_url: https://github.com/example/repo\n"
+            "tasks:\n"
+            "  - id: task-supported\n"
+            "    description: Has tool command\n"
+            "    spec: Do something\n"
+            "    validation_checks: []\n"
+            "    tool_commands:\n"
+            "      fake-tool: \"echo 'Total input tokens: 5,000' && echo 'Total output tokens: 2,000'\"\n"
+            "  - id: task-unsupported\n"
+            "    description: No tool command for fake-tool\n"
+            "    spec: Do something else\n"
+            "    validation_checks: []\n"
+            "    tool_commands:\n"
+            "      other-tool: \"echo hello\"\n"
+        )
+
+        import subprocess
+        subprocess.run(["git", "init"], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, capture_output=True)
+        (tmp_path / "dummy.py").write_text("initial\n")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, capture_output=True)
+
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "execute-suite",
+                "--db", str(db_path),
+                "--suite-file", str(suite_file),
+                "--tool", "fake-tool",
+                "--repo", str(tmp_path),
+                "--parser", "claude-code",
+            ],
+        )
+        assert result.exit_code == 0, f"Failed: {result.output}"
+        assert "skipping" in result.output.lower() or "skip" in result.output.lower()
+
+        db = Database(db_path)
+        runs = db.list_runs()
+        assert len(runs) == 1
+        assert runs[0].task_id == "task-supported"
 
 
 class TestRunList:
@@ -3590,6 +3706,143 @@ def run_execute(
         f"  Duration: {exec_result.duration_seconds:.1f}s\n"
         f"  Validation: {passed}/{total_checks} checks passed"
     )
+
+
+@run.command("execute-suite")
+@click.option("--db", "db_path", type=click.Path(), default=str(DEFAULT_DB_PATH))
+@click.option("--suite-file", required=True, type=click.Path(exists=True),
+              help="Path to the suite YAML file")
+@click.option("--tool", "tool_name", required=True,
+              help="Tool name (must match a key in each task's tool_commands)")
+@click.option("--repo", "repo_path", required=True, type=click.Path(exists=True),
+              help="Path to the target git repository")
+@click.option("--parser", "parser_name", default=None,
+              help="Parser to use for token extraction (defaults to tool name)")
+@click.option("--timeout", "timeout_seconds", type=int, default=600,
+              help="Timeout for each tool execution in seconds")
+def run_execute_suite(
+    db_path: str,
+    suite_file: str,
+    tool_name: str,
+    repo_path: str,
+    parser_name: str | None,
+    timeout_seconds: int,
+) -> None:
+    """Execute all tasks in a suite for a given tool.
+
+    This is the primary automation entry point. It iterates every task in the
+    suite, skips tasks that have no tool_commands entry for the given tool,
+    and for each eligible task:
+    1. Records the git baseline (current HEAD)
+    2. Invokes the AI tool
+    3. Parses token usage from the tool's output
+    4. Runs validation checks
+    5. Counts lines changed since baseline
+    6. Records the run to the database
+
+    A summary is printed at the end with per-task results.
+    """
+    try:
+        suite_def = load_suite(Path(suite_file))
+    except SuiteLoadError as e:
+        raise click.ClickException(str(e))
+
+    repo = Path(repo_path)
+    effective_parser = parser_name or tool_name
+
+    try:
+        parser = ParserRegistry.get(effective_parser)
+    except KeyError as e:
+        raise click.ClickException(str(e))
+
+    _ensure_parent(Path(db_path))
+    db = Database(Path(db_path))
+
+    results_summary: list[dict] = []
+
+    for task in suite_def.tasks:
+        if tool_name not in task.tool_commands:
+            click.echo(f"Skipping task '{task.id}' — no command for tool '{tool_name}'")
+            continue
+
+        click.echo(f"\n--- Executing task '{task.id}' with {tool_name} ---")
+
+        # Record git baseline
+        baseline_result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+        )
+        if baseline_result.returncode != 0:
+            click.echo(f"  ERROR: Failed to get git baseline: {baseline_result.stderr}", err=True)
+            continue
+        baseline_sha = baseline_result.stdout.strip()
+
+        # Execute the tool
+        try:
+            exec_result = execute_tool(
+                task=task,
+                tool_name=tool_name,
+                cwd=repo,
+                timeout_seconds=timeout_seconds,
+            )
+        except (ValueError, TimeoutError) as e:
+            click.echo(f"  ERROR: {e}", err=True)
+            continue
+
+        # Parse token usage
+        try:
+            token_usage = parser.parse(exec_result.output)
+        except ValueError as e:
+            click.echo(f"  ERROR: Failed to parse tokens: {e}", err=True)
+            continue
+
+        # Run validation checks
+        validation_results = run_validation_checks(task.validation_checks, cwd=repo)
+
+        # Count lines changed
+        lines_changed = count_lines_changed(repo, baseline_sha)
+
+        # Assemble and save
+        record = record_run(
+            suite_name=suite_def.name,
+            task_id=task.id,
+            tool_name=tool_name,
+            token_usage=token_usage,
+            lines_changed=lines_changed,
+            validation_results=validation_results,
+            phases={},
+            duration_seconds=exec_result.duration_seconds,
+        )
+        run_id = db.save_run(record)
+
+        passed = sum(1 for v in validation_results if v.passed)
+        total_checks = len(validation_results)
+        click.echo(
+            f"  Recorded (ID: {run_id[:8]}): "
+            f"tokens={token_usage.total_tokens:,}  "
+            f"LOC={lines_changed}  "
+            f"time={exec_result.duration_seconds:.1f}s  "
+            f"checks={passed}/{total_checks}"
+        )
+        results_summary.append({
+            "task_id": task.id,
+            "total_tokens": token_usage.total_tokens,
+            "lines_changed": lines_changed,
+            "duration": exec_result.duration_seconds,
+            "checks_passed": passed,
+            "checks_total": total_checks,
+        })
+
+    # Print summary
+    click.echo(f"\n=== Suite '{suite_def.name}' complete ===")
+    click.echo(f"Tasks executed: {len(results_summary)}/{len(suite_def.tasks)}")
+    if results_summary:
+        total_tokens = sum(r["total_tokens"] for r in results_summary)
+        total_duration = sum(r["duration"] for r in results_summary)
+        click.echo(f"Total tokens: {total_tokens:,}")
+        click.echo(f"Total duration: {total_duration:.1f}s")
 
 
 @run.command("record")
