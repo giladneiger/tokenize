@@ -4,7 +4,7 @@
 
 **Goal:** Build a CLI tool that defines benchmark suites of coding tasks, automatically captures token usage when running them through different AI coding methodologies, and produces scorecards comparing efficiency and performance across tools.
 
-**Architecture:** A Python CLI application using Click, with SQLite for run data storage. Benchmark suites are YAML-defined collections of tasks, each with a spec and validation script. The tool automates the full benchmark loop: it invokes AI coding tools as subprocesses, captures their output, parses token usage via a pluggable parser system, runs validation checks, counts lines changed, and records everything. A metrics engine computes all derived metrics from raw run data, and a report generator produces both JSON and human-readable scorecards.
+**Architecture:** A Python CLI application using Click, with SQLite for run data storage. Benchmark suites are YAML-defined collections of tasks, each with a spec and validation script. The tool automates the full benchmark loop: it invokes AI coding tools as subprocesses, captures their output, parses token usage via a pluggable parser system, runs validation checks, counts lines changed, measures wall-clock execution time, and records everything. A metrics engine computes all derived metrics from raw run data, and a report generator produces both JSON and human-readable scorecards.
 
 **Tech Stack:** Python 3.11+, Click (CLI), SQLite (storage via Python stdlib sqlite3), PyYAML (suite definitions), rich (terminal output formatting), pytest (testing)
 
@@ -56,13 +56,25 @@
 
 ### Decision 9: Automated execution via subprocess invocation with configurable tool commands
 
-**Why:** The user explicitly requires automatic measurement. The tool must be able to invoke an AI coding tool (e.g., Claude Code, Aider) as a subprocess, feed it the task spec, capture its full output (for token parsing), then automatically run validation checks and count lines changed. Each suite YAML task includes an optional `tool_commands` map that defines how to invoke each tool for that task. For tools like Claude Code, this is a shell command (e.g., `claude -p "$(cat spec.txt)" --output-format text`). The runner captures stdout/stderr, pipes it through the parser, then runs validation. This makes measurement fully automatic rather than requiring the user to run the tool separately and paste logs.
+**Why:** The user explicitly requires automatic measurement. The tool must be able to invoke an AI coding tool (e.g., Claude Code, Aider) as a subprocess, feed it the task spec, capture its full output (for token parsing), then automatically run validation checks and count lines changed. Each suite YAML task includes an optional `tool_commands` map that defines how to invoke each tool for that task. For tools like Claude Code, this is a shell command template with a `{spec}` placeholder (e.g., `claude -p {spec} --output-format text`). The `{spec}` placeholder is automatically shell-quoted via `shlex.quote()` at execution time (see Decision 12). The runner captures stdout/stderr, pipes it through the parser, then runs validation. This makes measurement fully automatic rather than requiring the user to run the tool separately and paste logs.
 
 **Trade-off:** Shell command invocation is inherently tool-specific and may be fragile across tool versions. But it is the only way to achieve automatic measurement without building per-tool SDKs. The `run record` command remains available as a fallback for manual recording when automation is impractical.
 
 ### Decision 10: Dual recording paths — automated `run execute` and manual `run record`
 
 **Why:** Full automation (Decision 9) is the primary path, but some scenarios require manual recording: tools that cannot be invoked via CLI, proprietary tools, or when the user already has logs. Both paths produce identical `RunRecord` objects and feed the same metrics/reporting pipeline. The `run record` command accepts `--log-file` (parsed by the tool's parser) or raw `--input-tokens`/`--output-tokens`, plus optional `--validation-result` flags to supply check outcomes. This ensures the performance dimension (completion score) is always available regardless of recording path.
+
+### Decision 11: Wall-clock time as a first-class metric
+
+**Why:** The user explicitly asked for "performance" measurement alongside token usage. Wall-clock time — how long the AI tool takes to complete a task — is the most intuitive performance dimension and is trivially capturable during automated execution (just time the subprocess). For manual recording, it is supplied via `--duration-seconds`. This metric enables cost-per-second analysis and distinguishes between tools that are token-efficient but slow vs. fast but token-heavy. The `RunRecord` stores `duration_seconds: Optional[float]` — `None` when not measured (e.g., older manual recordings).
+
+### Decision 12: Shell-safe spec substitution via shlex.quote
+
+**Why:** The `{spec}` placeholder in tool command templates is replaced with the task's spec string, which is user-authored YAML text. Without escaping, specs containing shell metacharacters (quotes, `$()`, backticks) would be interpreted by the shell, causing at best broken commands and at worst arbitrary execution. We use `shlex.quote()` around the spec value before substitution. This is not a theoretical concern — task specs routinely contain apostrophes, curly braces, and other shell-sensitive characters.
+
+### Decision 13: `completion_score` returns `None` when no validation checks exist
+
+**Why:** A task with zero validation checks has no measured performance. Returning `0.0` (the prior behavior) would falsely label it as "completely failed," polluting scorecards and comparisons. Returning `None` makes the semantics explicit: "performance was not measured." The metrics engine and scorecard skip `None` completion scores when averaging, and the report displays "N/A" for unmeasured performance.
 
 ---
 
@@ -328,9 +340,9 @@ class TestTaskDefinition:
             description="A task",
             spec="Do something",
             validation_checks=[],
-            tool_commands={"claude-code": "claude -p '{spec}' --output-format text"},
+            tool_commands={"claude-code": "claude -p {spec} --output-format text"},
         )
-        assert task.tool_commands["claude-code"] == "claude -p '{spec}' --output-format text"
+        assert task.tool_commands["claude-code"] == "claude -p {spec} --output-format text"
 
     def test_tool_commands_default_empty(self):
         task = TaskDefinition(
@@ -432,7 +444,32 @@ class TestRunRecord:
             validation_results=[],
             phases={},
         )
-        assert record.completion_score == 0.0
+        assert record.completion_score is None
+
+    def test_duration_seconds(self):
+        record = RunRecord(
+            suite_name="my-suite",
+            task_id="task-1",
+            tool_name="claude-code",
+            token_usage=TokenUsage(input_tokens=100, output_tokens=100),
+            lines_changed=10,
+            validation_results=[],
+            phases={},
+            duration_seconds=45.2,
+        )
+        assert record.duration_seconds == 45.2
+
+    def test_duration_seconds_default_none(self):
+        record = RunRecord(
+            suite_name="my-suite",
+            task_id="task-1",
+            tool_name="claude-code",
+            token_usage=TokenUsage(input_tokens=100, output_tokens=100),
+            lines_changed=10,
+            validation_results=[],
+            phases={},
+        )
+        assert record.duration_seconds is None
 ```
 
 **Step 2: Run tests to verify they fail**
@@ -487,8 +524,10 @@ class TaskDefinition:
     Attributes:
         tool_commands: Mapping of tool_name -> shell command template for invoking
             that tool on this task. The placeholder '{spec}' in the command will be
-            replaced with the task spec at execution time. If a tool is not listed
-            here, it cannot be auto-executed for this task (manual recording only).
+            replaced with the shell-quoted task spec at execution time (via shlex.quote).
+            Do NOT wrap {spec} in quotes in the template — quoting is automatic.
+            If a tool is not listed here, it cannot be auto-executed for this task
+            (manual recording only).
     """
 
     id: str
@@ -538,12 +577,17 @@ class RunRecord:
     phases: dict[str, TokenUsage]
     run_id: Optional[str] = None
     timestamp: Optional[str] = None
+    duration_seconds: Optional[float] = None
 
     @property
-    def completion_score(self) -> float:
-        """Fraction of validation checks that passed (0.0 if no checks)."""
+    def completion_score(self) -> Optional[float]:
+        """Fraction of validation checks that passed, or None if no checks.
+
+        Returns None when no validation checks exist (performance not measured),
+        rather than 0.0 which would falsely indicate complete failure.
+        """
         if not self.validation_results:
-            return 0.0
+            return None
         passed = sum(1 for v in self.validation_results if v.passed)
         return passed / len(self.validation_results)
 ```
@@ -972,6 +1016,18 @@ class TestSaveAndLoadRun:
         loaded = db.get_run(run_id)
         assert loaded.timestamp is not None
 
+    def test_save_and_load_duration(self, db: Database):
+        record = self._make_record(duration_seconds=42.5)
+        run_id = db.save_run(record)
+        loaded = db.get_run(run_id)
+        assert loaded.duration_seconds == pytest.approx(42.5)
+
+    def test_save_and_load_no_duration(self, db: Database):
+        record = self._make_record()  # duration_seconds defaults to None
+        run_id = db.save_run(record)
+        loaded = db.get_run(run_id)
+        assert loaded.duration_seconds is None
+
     def test_get_nonexistent_run(self, db: Database):
         loaded = db.get_run("nonexistent-id")
         assert loaded is None
@@ -1080,7 +1136,8 @@ class Database:
                 lines_changed INTEGER NOT NULL,
                 validation_results_json TEXT NOT NULL,
                 phases_json TEXT NOT NULL,
-                timestamp TEXT NOT NULL
+                timestamp TEXT NOT NULL,
+                duration_seconds REAL
             );
 
             CREATE INDEX IF NOT EXISTS idx_runs_suite ON runs(suite_name);
@@ -1129,8 +1186,9 @@ class Database:
             """
             INSERT INTO runs (run_id, suite_name, task_id, tool_name,
                               input_tokens, output_tokens, lines_changed,
-                              validation_results_json, phases_json, timestamp)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              validation_results_json, phases_json, timestamp,
+                              duration_seconds)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
@@ -1143,6 +1201,7 @@ class Database:
                 validation_json,
                 phases_json,
                 timestamp,
+                record.duration_seconds,
             ),
         )
         self._conn.commit()
@@ -1224,6 +1283,7 @@ class Database:
             validation_results=validation_results,
             phases=phases,
             timestamp=row["timestamp"],
+            duration_seconds=row["duration_seconds"],
         )
 
     def close(self) -> None:
@@ -1275,8 +1335,8 @@ tasks:
       - name: build
         command: python -m py_compile app.py
     tool_commands:
-      claude-code: "claude -p '{spec}' --output-format text"
-      aider: "aider --message '{spec}'"
+      claude-code: "claude -p {spec} --output-format text"
+      aider: "aider --message {spec}"
 
   - id: add-user-model
     description: Create a User SQLAlchemy model
@@ -1287,7 +1347,7 @@ tasks:
       - name: unit-tests
         command: pytest tests/test_models.py -v
     tool_commands:
-      claude-code: "claude -p '{spec}' --output-format text"
+      claude-code: "claude -p {spec} --output-format text"
 ```
 
 `tests/fixtures/invalid_suite.yaml`:
@@ -1670,10 +1730,10 @@ class TestEfficiencyScore:
         score = compute_efficiency_score(record)
         assert score == 0.0
 
-    def test_no_validation_checks(self):
+    def test_no_validation_checks_returns_none(self):
         record = _make_record(validation_results=[])
         score = compute_efficiency_score(record)
-        assert score == 0.0
+        assert score is None
 
 
 class TestFixLoopOverhead:
@@ -1822,6 +1882,26 @@ class TestScorecard:
         assert "avg_cost" in d
         assert "avg_fix_loop_overhead" in d
         assert "avg_planning_to_execution_ratio" in d
+        assert "avg_duration_seconds" in d
+
+    def test_scorecard_with_duration(self):
+        r1 = _make_record(duration_seconds=30.0)
+        r2 = _make_record(duration_seconds=50.0)
+        scorecard = compute_scorecard(
+            [r1, r2],
+            input_price_per_mtok=3.0,
+            output_price_per_mtok=15.0,
+        )
+        assert scorecard.avg_duration_seconds == pytest.approx(40.0)
+
+    def test_scorecard_no_duration(self):
+        r1 = _make_record()  # duration_seconds defaults to None
+        scorecard = compute_scorecard(
+            [r1],
+            input_price_per_mtok=3.0,
+            output_price_per_mtok=15.0,
+        )
+        assert scorecard.avg_duration_seconds is None
 ```
 
 **Step 2: Run tests to verify they fail**
@@ -1864,12 +1944,15 @@ def compute_tokens_per_loc(record: RunRecord) -> float:
     return record.token_usage.total_tokens / record.lines_changed
 
 
-def compute_efficiency_score(record: RunRecord) -> float:
+def compute_efficiency_score(record: RunRecord) -> Optional[float]:
     """Completion score per million tokens.
 
     Formula: (completion_score / total_tokens) * 1_000_000
-    Returns 0.0 if completion_score is 0 or no tokens used.
+    Returns None if completion_score is None (no checks defined).
+    Returns 0.0 if completion_score is 0.0.
     """
+    if record.completion_score is None:
+        return None
     if record.completion_score == 0.0:
         return 0.0
     total = record.token_usage.total_tokens
@@ -1939,13 +2022,14 @@ class Scorecard:
     avg_total_tokens: float
     avg_input_tokens: float
     avg_output_tokens: float
-    avg_completion_score: float
+    avg_completion_score: Optional[float]
     avg_tokens_per_loc: float
-    avg_efficiency_score: float
+    avg_efficiency_score: Optional[float]
     avg_cost: float
     avg_fix_loop_overhead: Optional[float]
     avg_planning_to_execution_ratio: Optional[float]
-    full_pass_rate: float
+    full_pass_rate: Optional[float]
+    avg_duration_seconds: Optional[float]
 
     def to_dict(self) -> dict:
         """Convert to a plain dict for JSON serialization."""
@@ -1961,6 +2045,7 @@ class Scorecard:
             "avg_fix_loop_overhead": self.avg_fix_loop_overhead,
             "avg_planning_to_execution_ratio": self.avg_planning_to_execution_ratio,
             "full_pass_rate": self.full_pass_rate,
+            "avg_duration_seconds": self.avg_duration_seconds,
         }
 
 
@@ -2000,13 +2085,14 @@ def compute_scorecard(
             avg_total_tokens=0.0,
             avg_input_tokens=0.0,
             avg_output_tokens=0.0,
-            avg_completion_score=0.0,
+            avg_completion_score=None,
             avg_tokens_per_loc=0.0,
-            avg_efficiency_score=0.0,
+            avg_efficiency_score=None,
             avg_cost=0.0,
             avg_fix_loop_overhead=None,
             avg_planning_to_execution_ratio=None,
-            full_pass_rate=0.0,
+            full_pass_rate=None,
+            avg_duration_seconds=None,
         )
 
     total_tokens = [r.token_usage.total_tokens for r in records]
@@ -2021,15 +2107,18 @@ def compute_scorecard(
     ]
     fix_overheads = [compute_fix_loop_overhead(r) for r in records]
     planning_ratios = [compute_planning_to_execution_ratio(r) for r in records]
+    durations = [r.duration_seconds for r in records]
 
     # Full pass rate: fraction of runs where completion_score == 1.0
-    # (i.e. all validation checks passed). This is named full_pass_rate
-    # rather than "first_attempt_success_rate" because we cannot know from
-    # a single run record whether it was the first attempt — that requires
-    # external context about retries. What we can measure is how often the
-    # tool achieves a perfect score.
-    full_pass_count = sum(1 for r in records if r.completion_score == 1.0)
-    full_pass_rate = full_pass_count / len(records)
+    # (i.e. all validation checks passed). Only considers runs that have
+    # validation checks (completion_score is not None). Returns None if
+    # no runs have validation checks.
+    scored_runs = [r for r in records if r.completion_score is not None]
+    if scored_runs:
+        full_pass_count = sum(1 for r in scored_runs if r.completion_score == 1.0)
+        full_pass_rate: Optional[float] = full_pass_count / len(scored_runs)
+    else:
+        full_pass_rate = None
 
     # For tokens_per_loc, filter out inf values for averaging
     finite_tpl = [t for t in tokens_per_loc if t != float("inf")]
@@ -2039,13 +2128,14 @@ def compute_scorecard(
         avg_total_tokens=_safe_avg(total_tokens),
         avg_input_tokens=_safe_avg(input_tokens),
         avg_output_tokens=_safe_avg(output_tokens),
-        avg_completion_score=_safe_avg(completion_scores),
+        avg_completion_score=_safe_avg_optional(completion_scores),
         avg_tokens_per_loc=_safe_avg(finite_tpl),
-        avg_efficiency_score=_safe_avg(efficiency_scores),
+        avg_efficiency_score=_safe_avg_optional(efficiency_scores),
         avg_cost=_safe_avg(costs),
         avg_fix_loop_overhead=_safe_avg_optional(fix_overheads),
         avg_planning_to_execution_ratio=_safe_avg_optional(planning_ratios),
         full_pass_rate=full_pass_rate,
+        avg_duration_seconds=_safe_avg_optional(durations),
     )
 ```
 
@@ -2085,6 +2175,7 @@ from tokenize_cli.runner import (
     count_lines_changed,
     record_run,
     execute_tool,
+    ExecutionResult,
 )
 from tokenize_cli.models import (
     TaskDefinition,
@@ -2213,8 +2304,8 @@ class TestCountLinesChanged:
 
 
 class TestExecuteTool:
-    def test_execute_returns_stdout(self, tmp_path: Path):
-        """Test that execute_tool captures the tool's stdout."""
+    def test_execute_returns_output_and_duration(self, tmp_path: Path):
+        """Test that execute_tool returns an ExecutionResult with output and timing."""
         task = TaskDefinition(
             id="task-1",
             description="Test task",
@@ -2222,30 +2313,56 @@ class TestExecuteTool:
             validation_checks=[],
             tool_commands={"echo-tool": "echo 'hello from tool'"},
         )
-        output = execute_tool(
+        result = execute_tool(
             task=task,
             tool_name="echo-tool",
             cwd=tmp_path,
             timeout_seconds=10,
         )
-        assert "hello from tool" in output
+        assert isinstance(result, ExecutionResult)
+        assert "hello from tool" in result.output
+        assert result.duration_seconds >= 0.0
 
-    def test_execute_substitutes_spec(self, tmp_path: Path):
-        """Test that {spec} placeholder is replaced with the task spec."""
+    def test_execute_substitutes_spec_with_shell_quoting(self, tmp_path: Path):
+        """Test that {spec} is replaced with shell-quoted spec (safe from injection).
+
+        Note: tool_commands should use {spec} WITHOUT surrounding quotes.
+        shlex.quote() adds its own quoting, so 'echo {spec}' becomes
+        'echo 'implement feature X'' which the shell handles correctly.
+        """
         task = TaskDefinition(
             id="task-1",
             description="Test task",
             spec="implement feature X",
             validation_checks=[],
-            tool_commands={"echo-tool": "echo '{spec}'"},
+            tool_commands={"echo-tool": "echo {spec}"},
         )
-        output = execute_tool(
+        result = execute_tool(
             task=task,
             tool_name="echo-tool",
             cwd=tmp_path,
             timeout_seconds=10,
         )
-        assert "implement feature X" in output
+        assert "implement feature X" in result.output
+
+    def test_execute_spec_with_shell_metacharacters(self, tmp_path: Path):
+        """Test that specs with shell metacharacters are safely quoted."""
+        task = TaskDefinition(
+            id="task-1",
+            description="Test task",
+            spec="it's a $(dangerous) `spec` with $VAR",
+            validation_checks=[],
+            tool_commands={"echo-tool": "echo {spec}"},
+        )
+        result = execute_tool(
+            task=task,
+            tool_name="echo-tool",
+            cwd=tmp_path,
+            timeout_seconds=10,
+        )
+        # The spec should appear literally, not be interpreted by the shell
+        assert "$(dangerous)" in result.output
+        assert "$VAR" in result.output
 
     def test_execute_raises_for_missing_tool_command(self, tmp_path: Path):
         """Test error when task has no command for the requested tool."""
@@ -2290,14 +2407,14 @@ class TestExecuteTool:
             validation_checks=[],
             tool_commands={"err-tool": "echo 'stderr msg' >&2 && echo 'stdout msg'"},
         )
-        output = execute_tool(
+        result = execute_tool(
             task=task,
             tool_name="err-tool",
             cwd=tmp_path,
             timeout_seconds=10,
         )
-        assert "stdout msg" in output
-        assert "stderr msg" in output
+        assert "stdout msg" in result.output
+        assert "stderr msg" in result.output
 
 
 class TestRecordRun:
@@ -2339,7 +2456,10 @@ Expected: FAIL — `ModuleNotFoundError`
 
 from __future__ import annotations
 
+import shlex
 import subprocess
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -2352,16 +2472,25 @@ from tokenize_cli.models import (
 )
 
 
+@dataclass
+class ExecutionResult:
+    """Result of executing an AI tool, including output and timing."""
+
+    output: str
+    duration_seconds: float
+
+
 def execute_tool(
     task: TaskDefinition,
     tool_name: str,
     cwd: Path,
     timeout_seconds: int = 600,
-) -> str:
-    """Invoke an AI tool for a task and capture its full output.
+) -> ExecutionResult:
+    """Invoke an AI tool for a task and capture its full output and wall-clock time.
 
     The task's tool_commands dict must contain an entry for tool_name.
-    The '{spec}' placeholder in the command is replaced with the task spec.
+    The '{spec}' placeholder in the command is replaced with the shell-quoted
+    task spec (via shlex.quote) to prevent shell injection.
 
     Args:
         task: The task definition containing the tool command template.
@@ -2370,7 +2499,7 @@ def execute_tool(
         timeout_seconds: Maximum time to wait for the tool to complete.
 
     Returns:
-        Combined stdout + stderr output from the tool (for token parsing).
+        ExecutionResult with combined stdout+stderr output and wall-clock duration.
 
     Raises:
         ValueError: If the task has no command for the given tool.
@@ -2383,8 +2512,10 @@ def execute_tool(
         )
 
     command_template = task.tool_commands[tool_name]
-    command = command_template.replace("{spec}", task.spec)
+    # Shell-quote the spec to prevent injection from user-authored YAML
+    command = command_template.replace("{spec}", shlex.quote(task.spec))
 
+    start = time.monotonic()
     try:
         proc = subprocess.run(
             command,
@@ -2394,8 +2525,12 @@ def execute_tool(
             text=True,
             timeout=timeout_seconds,
         )
+        elapsed = time.monotonic() - start
         # Combine stdout and stderr — token usage info may appear in either
-        return proc.stdout + "\n" + proc.stderr
+        return ExecutionResult(
+            output=proc.stdout + "\n" + proc.stderr,
+            duration_seconds=round(elapsed, 2),
+        )
     except subprocess.TimeoutExpired as e:
         raise TimeoutError(
             f"Tool '{tool_name}' timed out after {timeout_seconds}s "
@@ -2487,6 +2622,7 @@ def record_run(
     lines_changed: int,
     validation_results: list[ValidationResult],
     phases: dict[str, TokenUsage],
+    duration_seconds: Optional[float] = None,
 ) -> RunRecord:
     """Assemble a RunRecord from execution data.
 
@@ -2498,6 +2634,7 @@ def record_run(
         lines_changed: Number of lines changed.
         validation_results: Results from validation checks.
         phases: Per-phase token usage breakdown.
+        duration_seconds: Wall-clock time for tool execution, or None if not measured.
 
     Returns:
         A complete RunRecord.
@@ -2510,6 +2647,7 @@ def record_run(
         lines_changed=lines_changed,
         validation_results=validation_results,
         phases=phases,
+        duration_seconds=duration_seconds,
     )
 ```
 
@@ -2558,6 +2696,7 @@ def _make_scorecard(**overrides) -> Scorecard:
         avg_fix_loop_overhead=0.25,
         avg_planning_to_execution_ratio=0.4,
         full_pass_rate=0.6,
+        avg_duration_seconds=45.0,
     )
     defaults.update(overrides)
     return Scorecard(**defaults)
@@ -2582,6 +2721,7 @@ class TestJsonReport:
             "avg_output_tokens", "avg_completion_score", "avg_tokens_per_loc",
             "avg_efficiency_score", "avg_cost", "avg_fix_loop_overhead",
             "avg_planning_to_execution_ratio", "full_pass_rate",
+            "avg_duration_seconds",
         }
         assert set(sc.keys()) == expected_keys
 
@@ -2698,12 +2838,12 @@ def format_table_report(tool_name: str, scorecard: Scorecard) -> str:
     table.add_row("Avg Output Tokens", f"{scorecard.avg_output_tokens:,.0f}")
     table.add_row(
         "Avg Completion Score",
-        f"{scorecard.avg_completion_score * 100:.1f}%",
+        _fmt_optional_pct(scorecard.avg_completion_score),
     )
     table.add_row("Avg Tokens/LOC", f"{scorecard.avg_tokens_per_loc:,.1f}")
     table.add_row(
         "Avg Efficiency Score",
-        f"{scorecard.avg_efficiency_score:.2f}",
+        f"{scorecard.avg_efficiency_score:.2f}" if scorecard.avg_efficiency_score is not None else "N/A",
     )
     table.add_row("Avg Cost", f"${scorecard.avg_cost:.2f}")
     table.add_row(
@@ -2716,7 +2856,11 @@ def format_table_report(tool_name: str, scorecard: Scorecard) -> str:
     )
     table.add_row(
         "Full Pass Rate",
-        f"{scorecard.full_pass_rate * 100:.1f}%",
+        _fmt_optional_pct(scorecard.full_pass_rate),
+    )
+    table.add_row(
+        "Avg Duration",
+        _fmt_optional_seconds(scorecard.avg_duration_seconds),
     )
 
     console.print(table)
@@ -2728,6 +2872,13 @@ def _fmt_optional_pct(value: float | None) -> str:
     if value is None:
         return "N/A"
     return f"{value * 100:.1f}%"
+
+
+def _fmt_optional_seconds(value: float | None) -> str:
+    """Format an optional duration in seconds or N/A."""
+    if value is None:
+        return "N/A"
+    return f"{value:.1f}s"
 
 
 def format_comparison_report(
@@ -2767,13 +2918,14 @@ def format_comparison_report(
     metrics = [
         ("Total Runs", lambda s: str(s.total_runs)),
         ("Avg Total Tokens", lambda s: f"{s.avg_total_tokens:,.0f}"),
-        ("Avg Completion Score", lambda s: f"{s.avg_completion_score * 100:.1f}%"),
+        ("Avg Completion Score", lambda s: _fmt_optional_pct(s.avg_completion_score)),
         ("Avg Tokens/LOC", lambda s: f"{s.avg_tokens_per_loc:,.1f}"),
-        ("Avg Efficiency Score", lambda s: f"{s.avg_efficiency_score:.2f}"),
+        ("Avg Efficiency Score", lambda s: _fmt_optional_pct(s.avg_efficiency_score)),
         ("Avg Cost", lambda s: f"${s.avg_cost:.2f}"),
         ("Fix-Loop Overhead", lambda s: _fmt_optional_pct(s.avg_fix_loop_overhead)),
         ("Planning/Exec Ratio", lambda s: _fmt_optional_pct(s.avg_planning_to_execution_ratio)),
-        ("Full Pass Rate", lambda s: f"{s.full_pass_rate * 100:.1f}%"),
+        ("Full Pass Rate", lambda s: _fmt_optional_pct(s.full_pass_rate)),
+        ("Avg Duration", lambda s: _fmt_optional_seconds(s.avg_duration_seconds)),
     ]
 
     for metric_name, formatter in metrics:
@@ -3374,7 +3526,7 @@ def run_execute(
     # Execute the tool
     click.echo(f"Executing {tool_name} on task '{task_id}'...")
     try:
-        tool_output = execute_tool(
+        exec_result = execute_tool(
             task=task,
             tool_name=tool_name,
             cwd=repo,
@@ -3391,7 +3543,7 @@ def run_execute(
         parser = ParserRegistry.get(effective_parser)
     except KeyError as e:
         raise click.ClickException(str(e))
-    token_usage = parser.parse(tool_output)
+    token_usage = parser.parse(exec_result.output)
 
     # Run validation checks
     click.echo(f"Running {len(task.validation_checks)} validation check(s)...")
@@ -3420,6 +3572,7 @@ def run_execute(
         lines_changed=lines_changed,
         validation_results=validation_results,
         phases=phases,
+        duration_seconds=exec_result.duration_seconds,
     )
 
     _ensure_parent(Path(db_path))
@@ -3434,6 +3587,7 @@ def run_execute(
         f"  Tokens: {token_usage.total_tokens:,} "
         f"(in: {token_usage.input_tokens:,}, out: {token_usage.output_tokens:,})\n"
         f"  Lines changed: {lines_changed}\n"
+        f"  Duration: {exec_result.duration_seconds:.1f}s\n"
         f"  Validation: {passed}/{total_checks} checks passed"
     )
 
@@ -3448,6 +3602,8 @@ def run_execute(
 @click.option("--input-tokens", type=int, default=None, help="Manual input token count")
 @click.option("--output-tokens", type=int, default=None, help="Manual output token count")
 @click.option("--lines-changed", type=int, required=True, help="Lines changed")
+@click.option("--duration-seconds", type=float, default=None,
+              help="Wall-clock execution time in seconds")
 @click.option("--phase", multiple=True,
               help="Phase token data: 'name:input:output' (repeatable)")
 @click.option("--validation-result", "validation_results_raw", multiple=True,
@@ -3461,6 +3617,7 @@ def run_record(
     input_tokens: Optional[int],
     output_tokens: Optional[int],
     lines_changed: int,
+    duration_seconds: Optional[float],
     phase: tuple[str, ...],
     validation_results_raw: tuple[str, ...],
 ) -> None:
@@ -3529,6 +3686,7 @@ def run_record(
         lines_changed=lines_changed,
         validation_results=validation_results,
         phases=phases,
+        duration_seconds=duration_seconds,
     )
 
     _ensure_parent(Path(db_path))
@@ -3557,6 +3715,7 @@ def run_list(db_path: str, suite_name: Optional[str], tool_name: Optional[str], 
                 "total_tokens": r.token_usage.total_tokens,
                 "lines_changed": r.lines_changed,
                 "completion_score": r.completion_score,
+                "duration_seconds": r.duration_seconds,
                 "timestamp": r.timestamp,
             }
             for r in runs
@@ -3567,10 +3726,13 @@ def run_list(db_path: str, suite_name: Optional[str], tool_name: Optional[str], 
             click.echo("No runs found.")
             return
         for r in runs:
+            score_str = f"{r.completion_score:.0%}" if r.completion_score is not None else "N/A"
+            duration_str = f"{r.duration_seconds:.1f}s" if r.duration_seconds is not None else ""
             click.echo(
                 f"  {r.run_id[:8]}  {r.suite_name}/{r.task_id}  "
                 f"tool={r.tool_name}  tokens={r.token_usage.total_tokens:,}  "
-                f"LOC={r.lines_changed}  score={r.completion_score:.0%}"
+                f"LOC={r.lines_changed}  score={score_str}"
+                + (f"  time={duration_str}" if duration_str else "")
             )
 
 
