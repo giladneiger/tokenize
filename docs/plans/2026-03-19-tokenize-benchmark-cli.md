@@ -26,7 +26,7 @@
 
 **Why:** Each AI tool (Claude Code, Aider, Codex CLI, etc.) reports token usage differently. Rather than if/else chains, we use a parser registry where each parser is a small class that knows how to extract token counts from a specific tool's output. New tools are added by writing one class and registering it. This is the key extensibility point.
 
-**Implementation:** A base `TokenParser` ABC with `parse(log_text) -> TokenUsage` method. A `ParserRegistry` that maps tool names to parser classes. Claude Code parser ships as the first implementation.
+**Implementation:** A base `TokenParser` ABC with `parse(log_text) -> TokenUsage` method. A `ParserRegistry` that maps tool names to parser classes. Claude Code parser ships as the first implementation. Phase-level token breakdowns (planning vs. implementation vs. review) are not parseable from tool output in a reliable way — tools do not emit structured phase markers. Phase data is therefore supplied manually via the `--phase` CLI flag. This keeps the parser interface focused on what it can reliably extract (total token counts) and avoids building fragile parsing for fictional output formats.
 
 ### Decision 4: Validation via subprocess execution of user-defined commands
 
@@ -44,6 +44,10 @@
 
 **Why:** The metric definitions (tokens per LOC, efficiency score, etc.) are the core intellectual property of this tool. They must be independently testable with known inputs/outputs, and their formulas must be pinned in tests so changes are intentional. A pure-function module with no I/O dependencies enables this.
 
+### Decision 8: CLI entry point named `tokenize-bench` (not `tokenize`)
+
+**Why:** `tokenize` is a Python standard library module. Using it as a CLI entry point name risks confusing users and could shadow the stdlib command. `tokenize-bench` is unambiguous, descriptive, and avoids any collision.
+
 ---
 
 ## Project Structure
@@ -54,6 +58,7 @@ tokenize/
 ├── src/
 │   └── tokenize_cli/
 │       ├── __init__.py
+│       ├── __main__.py               # python3 -m tokenize_cli support
 │       ├── cli.py                    # Click CLI entry point
 │       ├── models.py                 # Data models (dataclasses)
 │       ├── db.py                     # SQLite schema + CRUD operations
@@ -92,17 +97,19 @@ tokenize/
 **Files:**
 - Create: `pyproject.toml`
 - Create: `src/tokenize_cli/__init__.py`
+- Create: `src/tokenize_cli/__main__.py`
+- Create: `tests/conftest.py`
 - Modify: `.gitignore`
 
 **Step 1: Create pyproject.toml**
 
 ```toml
 [build-system]
-requires = ["setuptools>=68.0", "setuptools-scm"]
-build-backend = "setuptools.backends._legacy:_Backend"
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
 
 [project]
-name = "tokenize-cli"
+name = "tokenize-bench"
 version = "0.1.0"
 description = "Benchmark and compare token efficiency across AI coding tools and methodologies"
 requires-python = ">=3.11"
@@ -119,7 +126,7 @@ dev = [
 ]
 
 [project.scripts]
-tokenize = "tokenize_cli.cli:main"
+tokenize-bench = "tokenize_cli.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -136,7 +143,57 @@ testpaths = ["tests"]
 __version__ = "0.1.0"
 ```
 
-**Step 3: Update .gitignore**
+**Step 3: Create src/tokenize_cli/__main__.py**
+
+```python
+"""Support running as python3 -m tokenize_cli."""
+
+from tokenize_cli.cli import main
+
+if __name__ == "__main__":
+    main()
+```
+
+**Step 4: Create tests/conftest.py with shared fixtures**
+
+```python
+# tests/conftest.py
+"""Shared test fixtures."""
+
+import pytest
+from pathlib import Path
+from click.testing import CliRunner
+
+from tokenize_cli.db import Database
+
+
+@pytest.fixture
+def cli_runner() -> CliRunner:
+    """Click CliRunner for testing CLI commands."""
+    return CliRunner(mix_stderr=False)
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Database:
+    """Fresh database in a temp directory."""
+    return Database(tmp_path / "tokenize.db")
+
+
+@pytest.fixture
+def db_path(tmp_path: Path) -> Path:
+    """Path for a fresh database."""
+    return tmp_path / "tokenize.db"
+
+
+@pytest.fixture
+def sample_suite_path() -> Path:
+    """Path to the sample suite fixture."""
+    return Path(__file__).parent / "fixtures" / "sample_suite.yaml"
+```
+
+Note: This file imports `Database` and `CliRunner` which may not exist yet at creation time. That is expected — `conftest.py` is only loaded by pytest when tests actually run, and by that time (Task 4+) the `Database` class will exist and Click will be installed. The file will not cause import errors at file creation time.
+
+**Step 5: Update .gitignore**
 
 Append to existing `.gitignore`:
 
@@ -152,16 +209,16 @@ build/
 .pytest_cache/
 ```
 
-**Step 4: Install project in editable mode and verify**
+**Step 6: Install project in editable mode and verify**
 
 Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && python3 -m pip install -e ".[dev]"`
 Expected: Successful installation
 
-**Step 5: Commit**
+**Step 7: Commit**
 
 ```bash
-git add pyproject.toml src/tokenize_cli/__init__.py .gitignore
-git commit -m "feat: initialize project skeleton with pyproject.toml and src layout"
+git add pyproject.toml src/tokenize_cli/__init__.py src/tokenize_cli/__main__.py tests/conftest.py .gitignore
+git commit -m "feat: initialize project skeleton with pyproject.toml, src layout, and test fixtures"
 ```
 
 ---
@@ -179,7 +236,6 @@ git commit -m "feat: initialize project skeleton with pyproject.toml and src lay
 """Tests for core data models."""
 
 import pytest
-from dataclasses import FrozenInstanceError
 from tokenize_cli.models import (
     TokenUsage,
     TaskDefinition,
@@ -569,17 +625,10 @@ class TestClaudeCodeParser:
     def test_tool_name(self):
         assert ClaudeCodeParser.tool_name == "claude-code"
 
-    def test_parse_with_phase_markers(self):
-        """Test parsing output that includes phase information."""
+    def test_parse_ignores_non_total_token_lines(self):
+        """Ensure only 'Total' lines are matched, not partial matches."""
         log_text = (
-            "[phase:planning]\n"
-            "Planning the implementation...\n"
-            "Phase input tokens: 50,000\n"
-            "Phase output tokens: 20,000\n"
-            "[phase:implementation]\n"
-            "Implementing the feature...\n"
-            "Phase input tokens: 100,000\n"
-            "Phase output tokens: 25,000\n"
+            "Some random tokens: 999\n"
             "Total input tokens: 150,000\n"
             "Total output tokens: 45,000\n"
         )
@@ -587,35 +636,6 @@ class TestClaudeCodeParser:
         usage = parser.parse(log_text)
         assert usage.input_tokens == 150_000
         assert usage.output_tokens == 45_000
-
-    def test_parse_phases(self):
-        """Test phase-level token extraction."""
-        log_text = (
-            "[phase:planning]\n"
-            "Planning the implementation...\n"
-            "Phase input tokens: 50,000\n"
-            "Phase output tokens: 20,000\n"
-            "[phase:implementation]\n"
-            "Implementing the feature...\n"
-            "Phase input tokens: 100,000\n"
-            "Phase output tokens: 25,000\n"
-            "Total input tokens: 150,000\n"
-            "Total output tokens: 45,000\n"
-        )
-        parser = ClaudeCodeParser()
-        phases = parser.parse_phases(log_text)
-        assert "planning" in phases
-        assert phases["planning"].input_tokens == 50_000
-        assert phases["planning"].output_tokens == 20_000
-        assert "implementation" in phases
-        assert phases["implementation"].input_tokens == 100_000
-        assert phases["implementation"].output_tokens == 25_000
-
-    def test_parse_phases_no_phases_returns_empty(self):
-        log_text = "Total input tokens: 5000\nTotal output tokens: 2000\n"
-        parser = ClaudeCodeParser()
-        phases = parser.parse_phases(log_text)
-        assert phases == {}
 
 
 class TestParserRegistry:
@@ -637,9 +657,6 @@ class TestParserRegistry:
 
             def parse(self, log_text: str) -> TokenUsage:
                 return TokenUsage(input_tokens=0, output_tokens=0)
-
-            def parse_phases(self, log_text: str) -> dict[str, TokenUsage]:
-                return {}
 
         ParserRegistry.register(MyParser)
         parser = ParserRegistry.get("my-custom-tool")
@@ -683,8 +700,10 @@ from tokenize_cli.models import TokenUsage
 class TokenParser(ABC):
     """Abstract base class for tool-specific token parsers.
 
-    Each parser knows how to extract token usage from a specific
-    AI coding tool's output.
+    Each parser knows how to extract total token usage from a specific
+    AI coding tool's output. Phase-level breakdowns are not part of the
+    parser interface — they are supplied manually via the CLI because
+    tools do not emit structured phase markers.
     """
 
     tool_name: str  # Must be set by subclasses
@@ -701,19 +720,6 @@ class TokenParser(ABC):
 
         Raises:
             ValueError: If token information cannot be extracted.
-        """
-        ...
-
-    @abstractmethod
-    def parse_phases(self, log_text: str) -> dict[str, TokenUsage]:
-        """Parse per-phase token usage from tool output.
-
-        Args:
-            log_text: The raw text output from the tool's session.
-
-        Returns:
-            Dict mapping phase names to their TokenUsage.
-            Empty dict if no phase information is available.
         """
         ...
 ```
@@ -738,20 +744,12 @@ class ClaudeCodeParser(TokenParser):
     Expects lines like:
         Total input tokens:    150,000
         Total output tokens:   45,000
-
-    Optionally parses phase markers:
-        [phase:planning]
-        Phase input tokens: 50,000
-        Phase output tokens: 20,000
     """
 
     tool_name = "claude-code"
 
     _TOTAL_INPUT_RE = re.compile(r"Total input tokens:\s+([\d,]+)")
     _TOTAL_OUTPUT_RE = re.compile(r"Total output tokens:\s+([\d,]+)")
-    _PHASE_HEADER_RE = re.compile(r"\[phase:(\w+)\]")
-    _PHASE_INPUT_RE = re.compile(r"Phase input tokens:\s+([\d,]+)")
-    _PHASE_OUTPUT_RE = re.compile(r"Phase output tokens:\s+([\d,]+)")
 
     @staticmethod
     def _parse_int(s: str) -> int:
@@ -777,47 +775,6 @@ class ClaudeCodeParser(TokenParser):
             input_tokens=self._parse_int(input_match.group(1)),
             output_tokens=self._parse_int(output_match.group(1)),
         )
-
-    def parse_phases(self, log_text: str) -> dict[str, TokenUsage]:
-        phases: dict[str, TokenUsage] = {}
-        lines = log_text.split("\n")
-        current_phase: str | None = None
-
-        for line in lines:
-            header_match = self._PHASE_HEADER_RE.search(line)
-            if header_match:
-                current_phase = header_match.group(1)
-                continue
-
-            if current_phase is not None:
-                input_match = self._PHASE_INPUT_RE.search(line)
-                if input_match:
-                    input_tokens = self._parse_int(input_match.group(1))
-                    # Initialize or update
-                    if current_phase not in phases:
-                        phases[current_phase] = TokenUsage(
-                            input_tokens=input_tokens, output_tokens=0
-                        )
-                    else:
-                        phases[current_phase] = TokenUsage(
-                            input_tokens=input_tokens,
-                            output_tokens=phases[current_phase].output_tokens,
-                        )
-
-                output_match = self._PHASE_OUTPUT_RE.search(line)
-                if output_match:
-                    output_tokens = self._parse_int(output_match.group(1))
-                    if current_phase not in phases:
-                        phases[current_phase] = TokenUsage(
-                            input_tokens=0, output_tokens=output_tokens
-                        )
-                    else:
-                        phases[current_phase] = TokenUsage(
-                            input_tokens=phases[current_phase].input_tokens,
-                            output_tokens=output_tokens,
-                        )
-
-        return phases
 ```
 
 **Step 7: Implement the parser registry**
@@ -830,7 +787,7 @@ from __future__ import annotations
 
 from typing import Type
 
-from tokenize_cli.parsers.base import TokenParser, TokenUsage
+from tokenize_cli.parsers.base import TokenParser
 from tokenize_cli.parsers.claude_code import ClaudeCodeParser
 
 
@@ -867,7 +824,7 @@ class ParserRegistry:
 # Auto-register built-in parsers
 ParserRegistry.register(ClaudeCodeParser)
 
-__all__ = ["ParserRegistry", "TokenParser", "TokenUsage", "ClaudeCodeParser"]
+__all__ = ["ParserRegistry", "TokenParser", "ClaudeCodeParser"]
 ```
 
 **Step 8: Run tests to verify they pass**
@@ -894,19 +851,16 @@ git commit -m "feat: add pluggable token parser system with Claude Code parser"
 
 ```python
 # tests/test_db.py
-"""Tests for SQLite database layer."""
+"""Tests for SQLite database layer.
+
+Uses the shared `db` fixture from conftest.py.
+"""
 
 import json
 import pytest
 from pathlib import Path
 from tokenize_cli.db import Database
 from tokenize_cli.models import TokenUsage, RunRecord, ValidationResult
-
-
-@pytest.fixture
-def db(tmp_path: Path) -> Database:
-    """Create a fresh database in a temp directory."""
-    return Database(tmp_path / "test.db")
 
 
 class TestDatabaseInit:
@@ -2036,7 +1990,6 @@ git commit -m "feat: add pure-function metrics computation engine with scorecard
 import subprocess
 import pytest
 from pathlib import Path
-from unittest.mock import patch, MagicMock
 
 from tokenize_cli.runner import (
     run_validation_checks,
@@ -2620,65 +2573,26 @@ git commit -m "feat: add report generation with JSON and rich table formats"
 **Files:**
 - Create: `src/tokenize_cli/cli.py`
 - Create: `tests/test_cli.py`
-- Create: `tests/conftest.py`
 
-**Step 1: Create shared test fixtures**
+Note: `tests/conftest.py` was created in Task 1 with shared fixtures (`cli_runner`, `db`, `db_path`, `sample_suite_path`).
 
-```python
-# tests/conftest.py
-"""Shared test fixtures."""
-
-import pytest
-from pathlib import Path
-from click.testing import CliRunner
-
-from tokenize_cli.db import Database
-
-
-@pytest.fixture
-def cli_runner() -> CliRunner:
-    """Click CliRunner for testing CLI commands."""
-    return CliRunner(mix_stderr=False)
-
-
-@pytest.fixture
-def db(tmp_path: Path) -> Database:
-    """Fresh database in a temp directory."""
-    return Database(tmp_path / "tokenize.db")
-
-
-@pytest.fixture
-def db_path(tmp_path: Path) -> Path:
-    """Path for a fresh database."""
-    return tmp_path / "tokenize.db"
-
-
-@pytest.fixture
-def sample_suite_path() -> Path:
-    """Path to the sample suite fixture."""
-    return Path(__file__).parent / "fixtures" / "sample_suite.yaml"
-```
-
-**Step 2: Write failing tests for the CLI**
+**Step 1: Write failing tests for the CLI**
 
 ```python
 # tests/test_cli.py
-"""Tests for CLI commands."""
+"""Tests for CLI commands.
+
+Uses shared fixtures from conftest.py: cli_runner, db_path, sample_suite_path.
+"""
 
 import json
 import pytest
 from pathlib import Path
 from click.testing import CliRunner
-from unittest.mock import patch
 
 from tokenize_cli.cli import main
 from tokenize_cli.db import Database
 from tokenize_cli.models import TokenUsage, RunRecord, ValidationResult
-
-
-@pytest.fixture
-def cli_runner() -> CliRunner:
-    return CliRunner(mix_stderr=False)
 
 
 class TestSuiteValidate:
@@ -2936,12 +2850,12 @@ class TestParsers:
         assert "claude-code" in result.output
 ```
 
-**Step 3: Run tests to verify they fail**
+**Step 2: Run tests to verify they fail**
 
 Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && python3 -m pytest tests/test_cli.py -v`
 Expected: FAIL — `ModuleNotFoundError`
 
-**Step 4: Implement the CLI**
+**Step 3: Implement the CLI**
 
 ```python
 # src/tokenize_cli/cli.py
@@ -3093,7 +3007,7 @@ def run_record(
         parser = ParserRegistry.get(tool_name)
         log_text = Path(log_file).read_text()
         token_usage = parser.parse(log_text)
-        phases = parser.parse_phases(log_text)
+        phases = {}
     elif input_tokens is not None and output_tokens is not None:
         token_usage = TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens)
         phases = {}
@@ -3273,15 +3187,15 @@ def _ensure_parent(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 ```
 
-**Step 5: Run tests to verify they pass**
+**Step 4: Run tests to verify they pass**
 
 Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && python3 -m pytest tests/test_cli.py -v`
 Expected: All tests PASS
 
-**Step 6: Commit**
+**Step 5: Commit**
 
 ```bash
-git add src/tokenize_cli/cli.py tests/test_cli.py tests/conftest.py
+git add src/tokenize_cli/cli.py tests/test_cli.py
 git commit -m "feat: add CLI with suite, run, report, and parsers commands"
 ```
 
@@ -3298,7 +3212,10 @@ This test exercises the complete flow: load a suite, record runs, generate a rep
 
 ```python
 # tests/test_integration.py
-"""End-to-end integration tests for the complete tokenize workflow."""
+"""End-to-end integration tests for the complete tokenize workflow.
+
+Uses shared fixtures from conftest.py: cli_runner, sample_suite_path.
+"""
 
 import json
 import pytest
@@ -3308,16 +3225,6 @@ from click.testing import CliRunner
 from tokenize_cli.cli import main
 from tokenize_cli.db import Database
 from tokenize_cli.models import TokenUsage, RunRecord, ValidationResult
-
-
-@pytest.fixture
-def cli_runner() -> CliRunner:
-    return CliRunner(mix_stderr=False)
-
-
-@pytest.fixture
-def sample_suite_path() -> Path:
-    return Path(__file__).parent / "fixtures" / "sample_suite.yaml"
 
 
 class TestEndToEndWorkflow:
@@ -3476,7 +3383,7 @@ class TestEndToEndWorkflow:
 class TestPerformanceSmokeTest:
     """Verify report generation performs acceptably with many runs."""
 
-    def test_report_with_100_runs(self, tmp_path: Path):
+    def test_report_with_100_runs(self, cli_runner: CliRunner, tmp_path: Path):
         db_path = tmp_path / "perf.db"
         db = Database(db_path)
 
@@ -3498,10 +3405,9 @@ class TestPerformanceSmokeTest:
                 )
             )
 
-        runner = CliRunner(mix_stderr=False)
         import time
         start = time.monotonic()
-        result = runner.invoke(
+        result = cli_runner.invoke(
             main,
             [
                 "report", "scorecard",
@@ -3534,14 +3440,14 @@ git commit -m "feat: add end-to-end integration tests and performance smoke test
 
 ## Task 11: Final Polish — Help Text, Entry Point Verification, and Test Coverage
 
-**Step 1: Verify the CLI entry point works**
+**Step 1: Verify the CLI entry point works via python -m**
 
-Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && python3 -m tokenize_cli.cli --help`
+Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && python3 -m tokenize_cli --help`
 Expected: Help text with available commands (suite, run, report, parsers)
 
 **Step 2: Verify the installed entry point works**
 
-Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && pip install -e ".[dev]" && tokenize --help`
+Run: `cd /Users/giladneiger/clones/tokenize/.worktrees/tokenize-benchmark-cli && pip install -e ".[dev]" && tokenize-bench --help`
 Expected: Same help text
 
 **Step 3: Run full test suite with coverage**
