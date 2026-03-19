@@ -4,7 +4,7 @@
 
 **Goal:** Build a CLI tool that defines benchmark suites of coding tasks, automatically captures token usage when running them through different AI coding methodologies, and produces scorecards comparing efficiency and performance across tools.
 
-**Architecture:** A Python CLI application using Click, with SQLite for run data storage. Benchmark suites are YAML-defined collections of tasks, each with a spec and validation script. Token usage is captured by parsing tool-specific output via a pluggable parser system. A metrics engine computes all derived metrics from raw run data, and a report generator produces both JSON and human-readable scorecards.
+**Architecture:** A Python CLI application using Click, with SQLite for run data storage. Benchmark suites are YAML-defined collections of tasks, each with a spec and validation script. The tool automates the full benchmark loop: it invokes AI coding tools as subprocesses, captures their output, parses token usage via a pluggable parser system, runs validation checks, counts lines changed, and records everything. A metrics engine computes all derived metrics from raw run data, and a report generator produces both JSON and human-readable scorecards.
 
 **Tech Stack:** Python 3.11+, Click (CLI), SQLite (storage via Python stdlib sqlite3), PyYAML (suite definitions), rich (terminal output formatting), pytest (testing)
 
@@ -48,6 +48,16 @@
 
 **Why:** `tokenize` is a Python standard library module. Using it as a CLI entry point name risks confusing users and could shadow the stdlib command. `tokenize-bench` is unambiguous, descriptive, and avoids any collision.
 
+### Decision 9: Automated execution via subprocess invocation with configurable tool commands
+
+**Why:** The user explicitly requires automatic measurement. The tool must be able to invoke an AI coding tool (e.g., Claude Code, Aider) as a subprocess, feed it the task spec, capture its full output (for token parsing), then automatically run validation checks and count lines changed. Each suite YAML task includes an optional `tool_commands` map that defines how to invoke each tool for that task. For tools like Claude Code, this is a shell command (e.g., `claude -p "$(cat spec.txt)" --output-format text`). The runner captures stdout/stderr, pipes it through the parser, then runs validation. This makes measurement fully automatic rather than requiring the user to run the tool separately and paste logs.
+
+**Trade-off:** Shell command invocation is inherently tool-specific and may be fragile across tool versions. But it is the only way to achieve automatic measurement without building per-tool SDKs. The `run record` command remains available as a fallback for manual recording when automation is impractical.
+
+### Decision 10: Dual recording paths — automated `run execute` and manual `run record`
+
+**Why:** Full automation (Decision 9) is the primary path, but some scenarios require manual recording: tools that cannot be invoked via CLI, proprietary tools, or when the user already has logs. Both paths produce identical `RunRecord` objects and feed the same metrics/reporting pipeline. The `run record` command accepts `--log-file` (parsed by the tool's parser) or raw `--input-tokens`/`--output-tokens`, plus optional `--validation-result` flags to supply check outcomes. This ensures the performance dimension (completion score) is always available regardless of recording path.
+
 ---
 
 ## Project Structure
@@ -83,7 +93,8 @@ tokenize/
 │   ├── test_parsers.py
 │   ├── test_metrics.py
 │   ├── test_report.py
-│   └── test_cli.py
+│   ├── test_cli.py
+│   └── test_integration.py
 ├── docs/
 │   └── plans/
 │       └── 2026-03-19-tokenize-benchmark-cli.md
@@ -305,6 +316,25 @@ class TestTaskDefinition:
         )
         assert task.validation_checks == []
 
+    def test_tool_command(self):
+        task = TaskDefinition(
+            id="task-1",
+            description="A task",
+            spec="Do something",
+            validation_checks=[],
+            tool_commands={"claude-code": "claude -p '{spec}' --output-format text"},
+        )
+        assert task.tool_commands["claude-code"] == "claude -p '{spec}' --output-format text"
+
+    def test_tool_commands_default_empty(self):
+        task = TaskDefinition(
+            id="task-1",
+            description="A task",
+            spec="Do something",
+            validation_checks=[],
+        )
+        assert task.tool_commands == {}
+
 
 class TestSuiteDefinition:
     def test_creation(self):
@@ -446,12 +476,20 @@ class ValidationCheck:
 
 @dataclass
 class TaskDefinition:
-    """A single benchmark task within a suite."""
+    """A single benchmark task within a suite.
+
+    Attributes:
+        tool_commands: Mapping of tool_name -> shell command template for invoking
+            that tool on this task. The placeholder '{spec}' in the command will be
+            replaced with the task spec at execution time. If a tool is not listed
+            here, it cannot be auto-executed for this task (manual recording only).
+    """
 
     id: str
     description: str
     spec: str
     validation_checks: list[ValidationCheck]
+    tool_commands: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -1230,6 +1268,9 @@ tasks:
         timeout_seconds: 60
       - name: build
         command: python -m py_compile app.py
+    tool_commands:
+      claude-code: "claude -p '{spec}' --output-format text"
+      aider: "aider --message '{spec}'"
 
   - id: add-user-model
     description: Create a User SQLAlchemy model
@@ -1239,6 +1280,8 @@ tasks:
     validation_checks:
       - name: unit-tests
         command: pytest tests/test_models.py -v
+    tool_commands:
+      claude-code: "claude -p '{spec}' --output-format text"
 ```
 
 `tests/fixtures/invalid_suite.yaml`:
@@ -1284,6 +1327,24 @@ class TestLoadSuite:
         assert task.validation_checks[0].timeout_seconds == 60
         assert task.validation_checks[1].name == "build"
         assert task.validation_checks[1].timeout_seconds == 300  # default
+
+    def test_load_tool_commands(self):
+        suite = load_suite(FIXTURES_DIR / "sample_suite.yaml")
+        task = suite.tasks[0]
+        assert "claude-code" in task.tool_commands
+        assert "aider" in task.tool_commands
+        assert "claude" in task.tool_commands["claude-code"]
+
+    def test_load_task_without_tool_commands(self):
+        """Tasks without tool_commands should have empty dict."""
+        suite = load_suite(FIXTURES_DIR / "sample_suite.yaml")
+        # The second task has tool_commands too, but this tests the default behavior
+        # for tasks that don't specify them — tested via a direct model check
+        from tokenize_cli.models import TaskDefinition, ValidationCheck
+        task = TaskDefinition(
+            id="t", description="d", spec="s", validation_checks=[]
+        )
+        assert task.tool_commands == {}
 
     def test_load_nonexistent_file(self):
         with pytest.raises(SuiteLoadError, match="not found"):
@@ -1432,12 +1493,28 @@ def load_suite(path: Path) -> SuiteDefinition:
                 )
             )
 
+        # Parse tool_commands — optional mapping of tool_name -> shell command
+        tool_commands: dict[str, str] = {}
+        if "tool_commands" in task_raw:
+            raw_tc = task_raw["tool_commands"]
+            if not isinstance(raw_tc, dict):
+                raise SuiteLoadError(
+                    f"Task {i} 'tool_commands' must be a mapping"
+                )
+            for tool_name, cmd in raw_tc.items():
+                if not isinstance(cmd, str):
+                    raise SuiteLoadError(
+                        f"Task {i}, tool_commands['{tool_name}'] must be a string"
+                    )
+                tool_commands[tool_name] = cmd
+
         tasks.append(
             TaskDefinition(
                 id=task_raw["id"],
                 description=task_raw["description"],
                 spec=task_raw["spec"],
                 validation_checks=checks,
+                tool_commands=tool_commands,
             )
         )
 
@@ -1485,7 +1562,7 @@ Expected: All tests PASS
 
 ```bash
 git add src/tokenize_cli/suite.py tests/test_suite.py tests/fixtures/sample_suite.yaml tests/fixtures/invalid_suite.yaml
-git commit -m "feat: add YAML suite loading and validation"
+git commit -m "feat: add YAML suite loading and validation with tool_commands support"
 ```
 
 ---
@@ -1862,7 +1939,7 @@ class Scorecard:
     avg_cost: float
     avg_fix_loop_overhead: Optional[float]
     avg_planning_to_execution_ratio: Optional[float]
-    first_attempt_success_rate: float
+    full_pass_rate: float
 
     def to_dict(self) -> dict:
         """Convert to a plain dict for JSON serialization."""
@@ -1877,7 +1954,7 @@ class Scorecard:
             "avg_cost": self.avg_cost,
             "avg_fix_loop_overhead": self.avg_fix_loop_overhead,
             "avg_planning_to_execution_ratio": self.avg_planning_to_execution_ratio,
-            "first_attempt_success_rate": self.first_attempt_success_rate,
+            "full_pass_rate": self.full_pass_rate,
         }
 
 
@@ -1923,7 +2000,7 @@ def compute_scorecard(
             avg_cost=0.0,
             avg_fix_loop_overhead=None,
             avg_planning_to_execution_ratio=None,
-            first_attempt_success_rate=0.0,
+            full_pass_rate=0.0,
         )
 
     total_tokens = [r.token_usage.total_tokens for r in records]
@@ -1939,9 +2016,14 @@ def compute_scorecard(
     fix_overheads = [compute_fix_loop_overhead(r) for r in records]
     planning_ratios = [compute_planning_to_execution_ratio(r) for r in records]
 
-    # First-attempt success: completion_score == 1.0
-    first_attempt_successes = sum(1 for r in records if r.completion_score == 1.0)
-    first_attempt_success_rate = first_attempt_successes / len(records)
+    # Full pass rate: fraction of runs where completion_score == 1.0
+    # (i.e. all validation checks passed). This is named full_pass_rate
+    # rather than "first_attempt_success_rate" because we cannot know from
+    # a single run record whether it was the first attempt — that requires
+    # external context about retries. What we can measure is how often the
+    # tool achieves a perfect score.
+    full_pass_count = sum(1 for r in records if r.completion_score == 1.0)
+    full_pass_rate = full_pass_count / len(records)
 
     # For tokens_per_loc, filter out inf values for averaging
     finite_tpl = [t for t in tokens_per_loc if t != float("inf")]
@@ -1957,7 +2039,7 @@ def compute_scorecard(
         avg_cost=_safe_avg(costs),
         avg_fix_loop_overhead=_safe_avg_optional(fix_overheads),
         avg_planning_to_execution_ratio=_safe_avg_optional(planning_ratios),
-        first_attempt_success_rate=first_attempt_success_rate,
+        full_pass_rate=full_pass_rate,
     )
 ```
 
@@ -1975,7 +2057,7 @@ git commit -m "feat: add pure-function metrics computation engine with scorecard
 
 ---
 
-## Task 7: Benchmark Runner (Task Execution + Validation Orchestrator)
+## Task 7: Benchmark Runner (Execution, Validation, and Line Counting)
 
 **Files:**
 - Create: `src/tokenize_cli/runner.py`
@@ -1985,16 +2067,18 @@ git commit -m "feat: add pure-function metrics computation engine with scorecard
 
 ```python
 # tests/test_runner.py
-"""Tests for benchmark runner (task execution and validation orchestration)."""
+"""Tests for benchmark runner (tool execution, validation, and line counting)."""
 
 import subprocess
 import pytest
 from pathlib import Path
+from unittest.mock import patch, MagicMock
 
 from tokenize_cli.runner import (
     run_validation_checks,
     count_lines_changed,
     record_run,
+    execute_tool,
 )
 from tokenize_cli.models import (
     TaskDefinition,
@@ -2122,6 +2206,94 @@ class TestCountLinesChanged:
         assert lines == 0
 
 
+class TestExecuteTool:
+    def test_execute_returns_stdout(self, tmp_path: Path):
+        """Test that execute_tool captures the tool's stdout."""
+        task = TaskDefinition(
+            id="task-1",
+            description="Test task",
+            spec="Do something",
+            validation_checks=[],
+            tool_commands={"echo-tool": "echo 'hello from tool'"},
+        )
+        output = execute_tool(
+            task=task,
+            tool_name="echo-tool",
+            cwd=tmp_path,
+            timeout_seconds=10,
+        )
+        assert "hello from tool" in output
+
+    def test_execute_substitutes_spec(self, tmp_path: Path):
+        """Test that {spec} placeholder is replaced with the task spec."""
+        task = TaskDefinition(
+            id="task-1",
+            description="Test task",
+            spec="implement feature X",
+            validation_checks=[],
+            tool_commands={"echo-tool": "echo '{spec}'"},
+        )
+        output = execute_tool(
+            task=task,
+            tool_name="echo-tool",
+            cwd=tmp_path,
+            timeout_seconds=10,
+        )
+        assert "implement feature X" in output
+
+    def test_execute_raises_for_missing_tool_command(self, tmp_path: Path):
+        """Test error when task has no command for the requested tool."""
+        task = TaskDefinition(
+            id="task-1",
+            description="Test task",
+            spec="Do something",
+            validation_checks=[],
+            tool_commands={},
+        )
+        with pytest.raises(ValueError, match="No tool command"):
+            execute_tool(
+                task=task,
+                tool_name="nonexistent-tool",
+                cwd=tmp_path,
+                timeout_seconds=10,
+            )
+
+    def test_execute_timeout(self, tmp_path: Path):
+        """Test that tool execution respects timeout."""
+        task = TaskDefinition(
+            id="task-1",
+            description="Test task",
+            spec="Do something",
+            validation_checks=[],
+            tool_commands={"slow-tool": "sleep 60"},
+        )
+        with pytest.raises(TimeoutError):
+            execute_tool(
+                task=task,
+                tool_name="slow-tool",
+                cwd=tmp_path,
+                timeout_seconds=1,
+            )
+
+    def test_execute_captures_stderr_in_output(self, tmp_path: Path):
+        """Test that stderr is included in the captured output."""
+        task = TaskDefinition(
+            id="task-1",
+            description="Test task",
+            spec="Do something",
+            validation_checks=[],
+            tool_commands={"err-tool": "echo 'stderr msg' >&2 && echo 'stdout msg'"},
+        )
+        output = execute_tool(
+            task=task,
+            tool_name="err-tool",
+            cwd=tmp_path,
+            timeout_seconds=10,
+        )
+        assert "stdout msg" in output
+        assert "stderr msg" in output
+
+
 class TestRecordRun:
     def test_creates_run_record(self):
         token_usage = TokenUsage(input_tokens=5000, output_tokens=3000)
@@ -2157,7 +2329,7 @@ Expected: FAIL — `ModuleNotFoundError`
 
 ```python
 # src/tokenize_cli/runner.py
-"""Benchmark runner — executes validation checks and assembles run records."""
+"""Benchmark runner — executes AI tools, validation checks, and assembles run records."""
 
 from __future__ import annotations
 
@@ -2167,10 +2339,62 @@ from typing import Optional
 
 from tokenize_cli.models import (
     RunRecord,
+    TaskDefinition,
     TokenUsage,
     ValidationCheck,
     ValidationResult,
 )
+
+
+def execute_tool(
+    task: TaskDefinition,
+    tool_name: str,
+    cwd: Path,
+    timeout_seconds: int = 600,
+) -> str:
+    """Invoke an AI tool for a task and capture its full output.
+
+    The task's tool_commands dict must contain an entry for tool_name.
+    The '{spec}' placeholder in the command is replaced with the task spec.
+
+    Args:
+        task: The task definition containing the tool command template.
+        tool_name: Which tool to invoke (key in task.tool_commands).
+        cwd: Working directory for the tool invocation.
+        timeout_seconds: Maximum time to wait for the tool to complete.
+
+    Returns:
+        Combined stdout + stderr output from the tool (for token parsing).
+
+    Raises:
+        ValueError: If the task has no command for the given tool.
+        TimeoutError: If the tool exceeds the timeout.
+    """
+    if tool_name not in task.tool_commands:
+        raise ValueError(
+            f"No tool command defined for '{tool_name}' in task '{task.id}'. "
+            f"Available tools: {list(task.tool_commands.keys())}"
+        )
+
+    command_template = task.tool_commands[tool_name]
+    command = command_template.replace("{spec}", task.spec)
+
+    try:
+        proc = subprocess.run(
+            command,
+            shell=True,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+        )
+        # Combine stdout and stderr — token usage info may appear in either
+        return proc.stdout + "\n" + proc.stderr
+    except subprocess.TimeoutExpired as e:
+        raise TimeoutError(
+            f"Tool '{tool_name}' timed out after {timeout_seconds}s "
+            f"on task '{task.id}'"
+        ) from e
 
 
 def run_validation_checks(
@@ -2222,7 +2446,7 @@ def run_validation_checks(
 def count_lines_changed(repo_path: Path, baseline_sha: str) -> int:
     """Count lines added + deleted since a baseline commit.
 
-    Uses git diff --stat to count changed lines.
+    Uses git diff --numstat to count changed lines.
 
     Args:
         repo_path: Path to the git repository.
@@ -2292,7 +2516,7 @@ Expected: All tests PASS
 
 ```bash
 git add src/tokenize_cli/runner.py tests/test_runner.py
-git commit -m "feat: add benchmark runner with validation execution and line counting"
+git commit -m "feat: add benchmark runner with tool execution, validation, and line counting"
 ```
 
 ---
@@ -2327,7 +2551,7 @@ def _make_scorecard(**overrides) -> Scorecard:
         avg_cost=1.05,
         avg_fix_loop_overhead=0.25,
         avg_planning_to_execution_ratio=0.4,
-        first_attempt_success_rate=0.6,
+        full_pass_rate=0.6,
     )
     defaults.update(overrides)
     return Scorecard(**defaults)
@@ -2351,7 +2575,7 @@ class TestJsonReport:
             "total_runs", "avg_total_tokens", "avg_input_tokens",
             "avg_output_tokens", "avg_completion_score", "avg_tokens_per_loc",
             "avg_efficiency_score", "avg_cost", "avg_fix_loop_overhead",
-            "avg_planning_to_execution_ratio", "first_attempt_success_rate",
+            "avg_planning_to_execution_ratio", "full_pass_rate",
         }
         assert set(sc.keys()) == expected_keys
 
@@ -2485,8 +2709,8 @@ def format_table_report(tool_name: str, scorecard: Scorecard) -> str:
         _fmt_optional_pct(scorecard.avg_planning_to_execution_ratio),
     )
     table.add_row(
-        "First-Attempt Success Rate",
-        f"{scorecard.first_attempt_success_rate * 100:.1f}%",
+        "Full Pass Rate",
+        f"{scorecard.full_pass_rate * 100:.1f}%",
     )
 
     console.print(table)
@@ -2543,7 +2767,7 @@ def format_comparison_report(
         ("Avg Cost", lambda s: f"${s.avg_cost:.2f}"),
         ("Fix-Loop Overhead", lambda s: _fmt_optional_pct(s.avg_fix_loop_overhead)),
         ("Planning/Exec Ratio", lambda s: _fmt_optional_pct(s.avg_planning_to_execution_ratio)),
-        ("First-Attempt Success", lambda s: f"{s.first_attempt_success_rate * 100:.1f}%"),
+        ("Full Pass Rate", lambda s: f"{s.full_pass_rate * 100:.1f}%"),
     ]
 
     for metric_name, formatter in metrics:
@@ -2568,7 +2792,7 @@ git commit -m "feat: add report generation with JSON and rich table formats"
 
 ---
 
-## Task 9: CLI Entry Point — Suite and Run Management Commands
+## Task 9: CLI Entry Point — Suite, Run, Report, and Parsers Commands
 
 **Files:**
 - Create: `src/tokenize_cli/cli.py`
@@ -2577,6 +2801,10 @@ git commit -m "feat: add report generation with JSON and rich table formats"
 Note: `tests/conftest.py` was created in Task 1 with shared fixtures (`cli_runner`, `db`, `db_path`, `sample_suite_path`).
 
 **Step 1: Write failing tests for the CLI**
+
+The CLI has two run recording paths:
+1. `run execute` — the automated path: invokes the tool, parses tokens, runs validation, counts LOC, records everything.
+2. `run record` — the manual path: accepts token data from logs or direct input, with optional validation results.
 
 ```python
 # tests/test_cli.py
@@ -2682,6 +2910,90 @@ class TestRunRecord:
         assert len(runs) == 1
         assert runs[0].token_usage.input_tokens == 8000
         assert runs[0].token_usage.output_tokens == 4000
+
+    def test_record_run_with_validation_results(self, cli_runner: CliRunner, tmp_path: Path):
+        """Test recording a run with manual validation result flags."""
+        db_path = tmp_path / "test.db"
+
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "record",
+                "--db", str(db_path),
+                "--suite", "test-suite",
+                "--task", "task-1",
+                "--tool", "generic-tool",
+                "--input-tokens", "8000",
+                "--output-tokens", "4000",
+                "--lines-changed", "30",
+                "--validation-result", "tests:pass",
+                "--validation-result", "lint:fail",
+            ],
+        )
+        assert result.exit_code == 0
+
+        db = Database(db_path)
+        runs = db.list_runs()
+        assert len(runs) == 1
+        assert len(runs[0].validation_results) == 2
+        assert runs[0].validation_results[0].passed is True
+        assert runs[0].validation_results[1].passed is False
+        assert runs[0].completion_score == pytest.approx(0.5)
+
+
+class TestRunExecute:
+    def test_execute_with_echo_tool(self, cli_runner: CliRunner, tmp_path: Path):
+        """Test the automated execute flow with a simple echo-based 'tool'."""
+        db_path = tmp_path / "test.db"
+        suite_file = tmp_path / "suite.yaml"
+        suite_file.write_text(
+            "name: test-suite\n"
+            "description: Test suite\n"
+            "repo_url: https://github.com/example/repo\n"
+            "tasks:\n"
+            "  - id: task-1\n"
+            "    description: A test task\n"
+            "    spec: Do something\n"
+            "    validation_checks:\n"
+            "      - name: always-pass\n"
+            "        command: 'true'\n"
+            "        timeout_seconds: 10\n"
+            "    tool_commands:\n"
+            "      fake-tool: \"echo 'Total input tokens: 5,000' && echo 'Total output tokens: 2,000'\"\n"
+        )
+
+        # Initialize a git repo so line counting works
+        import subprocess
+        subprocess.run(["git", "init"], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, capture_output=True)
+        (tmp_path / "dummy.py").write_text("initial\n")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, capture_output=True)
+
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "execute",
+                "--db", str(db_path),
+                "--suite-file", str(suite_file),
+                "--task", "task-1",
+                "--tool", "fake-tool",
+                "--repo", str(tmp_path),
+                "--parser", "claude-code",
+            ],
+        )
+        assert result.exit_code == 0, f"Failed: {result.output}"
+        assert "recorded" in result.output.lower() or "saved" in result.output.lower()
+
+        db = Database(db_path)
+        runs = db.list_runs()
+        assert len(runs) == 1
+        assert runs[0].token_usage.input_tokens == 5_000
+        assert runs[0].token_usage.output_tokens == 2_000
+        # Validation should have run
+        assert len(runs[0].validation_results) == 1
+        assert runs[0].validation_results[0].passed is True
 
 
 class TestRunList:
@@ -2864,6 +3176,7 @@ Expected: FAIL — `ModuleNotFoundError`
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -2878,6 +3191,12 @@ from tokenize_cli.report import (
     format_json_report,
     format_table_report,
     format_comparison_report,
+)
+from tokenize_cli.runner import (
+    execute_tool,
+    run_validation_checks,
+    count_lines_changed,
+    record_run,
 )
 from tokenize_cli.suite import load_suite, validate_suite, SuiteLoadError
 
@@ -2947,6 +3266,7 @@ def suite_show(path: str, fmt: str) -> None:
                         {"name": c.name, "command": c.command}
                         for c in t.validation_checks
                     ],
+                    "tool_commands": t.tool_commands,
                 }
                 for t in suite_def.tasks
             ],
@@ -2961,6 +3281,9 @@ def suite_show(path: str, fmt: str) -> None:
             click.echo(f"  - {task.id}: {task.description}")
             for check in task.validation_checks:
                 click.echo(f"    Check: {check.name} -> {check.command}")
+            if task.tool_commands:
+                for tool, cmd in task.tool_commands.items():
+                    click.echo(f"    Tool [{tool}]: {cmd}")
 
 
 # ──────────────────────────────────────────────
@@ -2972,6 +3295,141 @@ def suite_show(path: str, fmt: str) -> None:
 def run() -> None:
     """Record and manage benchmark runs."""
     pass
+
+
+@run.command("execute")
+@click.option("--db", "db_path", type=click.Path(), default=str(DEFAULT_DB_PATH))
+@click.option("--suite-file", required=True, type=click.Path(exists=True),
+              help="Path to the suite YAML file")
+@click.option("--task", "task_id", required=True, help="Task ID to execute")
+@click.option("--tool", "tool_name", required=True,
+              help="Tool name (must match a key in the task's tool_commands)")
+@click.option("--repo", "repo_path", required=True, type=click.Path(exists=True),
+              help="Path to the target git repository")
+@click.option("--parser", "parser_name", default=None,
+              help="Parser to use for token extraction (defaults to tool name)")
+@click.option("--timeout", "timeout_seconds", type=int, default=600,
+              help="Timeout for tool execution in seconds")
+@click.option("--phase", multiple=True,
+              help="Phase token data: 'name:input:output' (repeatable)")
+def run_execute(
+    db_path: str,
+    suite_file: str,
+    task_id: str,
+    tool_name: str,
+    repo_path: str,
+    parser_name: Optional[str],
+    timeout_seconds: int,
+    phase: tuple[str, ...],
+) -> None:
+    """Execute a benchmark task: invoke tool, parse tokens, validate, record.
+
+    This is the primary automated benchmarking path. It:
+    1. Loads the suite and finds the specified task
+    2. Records the git baseline (current HEAD)
+    3. Invokes the AI tool via the task's tool_commands entry
+    4. Parses token usage from the tool's output
+    5. Runs all validation checks defined in the task
+    6. Counts lines changed since baseline
+    7. Records the complete run to the database
+    """
+    # Load suite and find task
+    try:
+        suite_def = load_suite(Path(suite_file))
+    except SuiteLoadError as e:
+        raise click.ClickException(str(e))
+
+    task = None
+    for t in suite_def.tasks:
+        if t.id == task_id:
+            task = t
+            break
+    if task is None:
+        raise click.ClickException(
+            f"Task '{task_id}' not found in suite '{suite_def.name}'. "
+            f"Available: {[t.id for t in suite_def.tasks]}"
+        )
+
+    repo = Path(repo_path)
+
+    # Record git baseline
+    baseline_result = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+    )
+    if baseline_result.returncode != 0:
+        raise click.ClickException(
+            f"Failed to get git baseline in {repo}: {baseline_result.stderr}"
+        )
+    baseline_sha = baseline_result.stdout.strip()
+
+    # Execute the tool
+    click.echo(f"Executing {tool_name} on task '{task_id}'...")
+    try:
+        tool_output = execute_tool(
+            task=task,
+            tool_name=tool_name,
+            cwd=repo,
+            timeout_seconds=timeout_seconds,
+        )
+    except ValueError as e:
+        raise click.ClickException(str(e))
+    except TimeoutError as e:
+        raise click.ClickException(str(e))
+
+    # Parse token usage
+    effective_parser = parser_name or tool_name
+    try:
+        parser = ParserRegistry.get(effective_parser)
+    except KeyError as e:
+        raise click.ClickException(str(e))
+    token_usage = parser.parse(tool_output)
+
+    # Run validation checks
+    click.echo(f"Running {len(task.validation_checks)} validation check(s)...")
+    validation_results = run_validation_checks(task.validation_checks, cwd=repo)
+
+    # Count lines changed
+    lines_changed = count_lines_changed(repo, baseline_sha)
+
+    # Parse manual phase overrides
+    phases: dict[str, TokenUsage] = {}
+    for phase_str in phase:
+        parts = phase_str.split(":")
+        if len(parts) != 3:
+            raise click.ClickException(
+                f"Invalid phase format '{phase_str}'. Expected 'name:input:output'"
+            )
+        name, inp, out = parts
+        phases[name] = TokenUsage(input_tokens=int(inp), output_tokens=int(out))
+
+    # Assemble and save
+    record = record_run(
+        suite_name=suite_def.name,
+        task_id=task_id,
+        tool_name=tool_name,
+        token_usage=token_usage,
+        lines_changed=lines_changed,
+        validation_results=validation_results,
+        phases=phases,
+    )
+
+    _ensure_parent(Path(db_path))
+    db = Database(Path(db_path))
+    run_id = db.save_run(record)
+
+    # Report results
+    passed = sum(1 for v in validation_results if v.passed)
+    total_checks = len(validation_results)
+    click.echo(
+        f"Run recorded (ID: {run_id})\n"
+        f"  Tokens: {token_usage.total_tokens:,} "
+        f"(in: {token_usage.input_tokens:,}, out: {token_usage.output_tokens:,})\n"
+        f"  Lines changed: {lines_changed}\n"
+        f"  Validation: {passed}/{total_checks} checks passed"
+    )
 
 
 @run.command("record")
@@ -2986,6 +3444,8 @@ def run() -> None:
 @click.option("--lines-changed", type=int, required=True, help="Lines changed")
 @click.option("--phase", multiple=True,
               help="Phase token data: 'name:input:output' (repeatable)")
+@click.option("--validation-result", "validation_results_raw", multiple=True,
+              help="Validation result: 'check_name:pass' or 'check_name:fail' (repeatable)")
 def run_record(
     db_path: str,
     suite_name: str,
@@ -2996,27 +3456,36 @@ def run_record(
     output_tokens: Optional[int],
     lines_changed: int,
     phase: tuple[str, ...],
+    validation_results_raw: tuple[str, ...],
 ) -> None:
-    """Record a benchmark run with token usage data.
+    """Record a benchmark run manually with token usage data.
 
     Token usage can be provided either via a --log-file (parsed by the
     tool-specific parser) or via --input-tokens and --output-tokens directly.
+
+    Validation results can be supplied via --validation-result flags to
+    populate the completion score (otherwise it defaults to 0.0).
     """
     # Resolve token usage
     if log_file:
-        parser = ParserRegistry.get(tool_name)
+        try:
+            parser = ParserRegistry.get(tool_name)
+        except KeyError:
+            raise click.ClickException(
+                f"No parser registered for tool '{tool_name}'. "
+                f"Use --input-tokens/--output-tokens instead, or register a parser."
+            )
         log_text = Path(log_file).read_text()
         token_usage = parser.parse(log_text)
-        phases = {}
     elif input_tokens is not None and output_tokens is not None:
         token_usage = TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens)
-        phases = {}
     else:
         raise click.ClickException(
             "Provide either --log-file or both --input-tokens and --output-tokens"
         )
 
     # Parse manual phase overrides
+    phases: dict[str, TokenUsage] = {}
     for phase_str in phase:
         parts = phase_str.split(":")
         if len(parts) != 3:
@@ -3026,13 +3495,33 @@ def run_record(
         name, inp, out = parts
         phases[name] = TokenUsage(input_tokens=int(inp), output_tokens=int(out))
 
+    # Parse validation results
+    validation_results: list[ValidationResult] = []
+    for vr_str in validation_results_raw:
+        parts = vr_str.split(":")
+        if len(parts) != 2 or parts[1] not in ("pass", "fail"):
+            raise click.ClickException(
+                f"Invalid validation-result format '{vr_str}'. "
+                f"Expected 'check_name:pass' or 'check_name:fail'"
+            )
+        check_name, outcome = parts
+        validation_results.append(
+            ValidationResult(
+                check_name=check_name,
+                passed=(outcome == "pass"),
+                exit_code=0 if outcome == "pass" else 1,
+                stdout="",
+                stderr="",
+            )
+        )
+
     record = RunRecord(
         suite_name=suite_name,
         task_id=task_id,
         tool_name=tool_name,
         token_usage=token_usage,
         lines_changed=lines_changed,
-        validation_results=[],  # Validation runs separately via suite commands
+        validation_results=validation_results,
         phases=phases,
     )
 
@@ -3196,7 +3685,7 @@ Expected: All tests PASS
 
 ```bash
 git add src/tokenize_cli/cli.py tests/test_cli.py
-git commit -m "feat: add CLI with suite, run, report, and parsers commands"
+git commit -m "feat: add CLI with suite, run (execute + record), report, and parsers commands"
 ```
 
 ---
@@ -3208,7 +3697,7 @@ git commit -m "feat: add CLI with suite, run, report, and parsers commands"
 
 **Step 1: Write the integration test**
 
-This test exercises the complete flow: load a suite, record runs, generate a report.
+This test exercises the complete flow: load a suite, execute runs (automated path), record runs (manual path), generate reports.
 
 ```python
 # tests/test_integration.py
@@ -3218,6 +3707,7 @@ Uses shared fixtures from conftest.py: cli_runner, sample_suite_path.
 """
 
 import json
+import subprocess
 import pytest
 from pathlib import Path
 from click.testing import CliRunner
@@ -3230,14 +3720,14 @@ from tokenize_cli.models import TokenUsage, RunRecord, ValidationResult
 class TestEndToEndWorkflow:
     """Tests the full workflow: validate suite -> record runs -> generate report."""
 
-    def test_full_workflow(self, cli_runner: CliRunner, tmp_path: Path, sample_suite_path: Path):
+    def test_full_workflow_manual_recording(self, cli_runner: CliRunner, tmp_path: Path, sample_suite_path: Path):
         db_path = tmp_path / "integration.db"
 
         # Step 1: Validate the suite
         result = cli_runner.invoke(main, ["suite", "validate", str(sample_suite_path)])
         assert result.exit_code == 0
 
-        # Step 2: Record multiple runs for the same tool
+        # Step 2: Record multiple runs for the same tool (with validation results)
         for i in range(3):
             result = cli_runner.invoke(
                 main,
@@ -3250,11 +3740,13 @@ class TestEndToEndWorkflow:
                     "--input-tokens", str(80_000 + i * 20_000),
                     "--output-tokens", str(40_000 + i * 10_000),
                     "--lines-changed", str(50 + i * 10),
+                    "--validation-result", "tests:pass",
+                    "--validation-result", "lint:pass",
                 ],
             )
             assert result.exit_code == 0
 
-        # Step 3: Record runs for a second tool
+        # Step 3: Record runs for a second tool (with mixed validation)
         for i in range(2):
             result = cli_runner.invoke(
                 main,
@@ -3267,6 +3759,8 @@ class TestEndToEndWorkflow:
                     "--input-tokens", str(150_000 + i * 30_000),
                     "--output-tokens", str(70_000 + i * 15_000),
                     "--lines-changed", str(60 + i * 5),
+                    "--validation-result", "tests:pass",
+                    "--validation-result", "lint:fail",
                 ],
             )
             assert result.exit_code == 0
@@ -3295,8 +3789,27 @@ class TestEndToEndWorkflow:
         report = json.loads(result.output)
         assert report["tool_name"] == "claude-code"
         assert report["scorecard"]["total_runs"] == 3
+        assert report["scorecard"]["avg_completion_score"] == 1.0  # all pass
+        assert report["scorecard"]["full_pass_rate"] == 1.0
 
-        # Step 6: Compare tools
+        # Step 6: Generate scorecard for aider (partial pass)
+        result = cli_runner.invoke(
+            main,
+            [
+                "report", "scorecard",
+                "--db", str(db_path),
+                "--tool", "aider",
+                "--input-price", "3.0",
+                "--output-price", "15.0",
+                "--format", "json",
+            ],
+        )
+        assert result.exit_code == 0
+        report = json.loads(result.output)
+        assert report["scorecard"]["avg_completion_score"] == 0.5  # 1/2 checks pass
+        assert report["scorecard"]["full_pass_rate"] == 0.0
+
+        # Step 7: Compare tools
         result = cli_runner.invoke(
             main,
             [
@@ -3310,6 +3823,71 @@ class TestEndToEndWorkflow:
         assert result.exit_code == 0
         assert "claude-code" in result.output
         assert "aider" in result.output
+
+    def test_automated_execute_flow(self, cli_runner: CliRunner, tmp_path: Path):
+        """Test the fully automated execute path end to end."""
+        db_path = tmp_path / "auto.db"
+        repo = tmp_path / "repo"
+        repo.mkdir()
+
+        # Set up a git repo
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, capture_output=True)
+        (repo / "app.py").write_text("# initial\n")
+        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True)
+
+        # Create a suite with an echo-based fake tool
+        suite_file = tmp_path / "suite.yaml"
+        suite_file.write_text(
+            "name: auto-test-suite\n"
+            "description: Automated test suite\n"
+            "repo_url: https://github.com/example/repo\n"
+            "tasks:\n"
+            "  - id: add-feature\n"
+            "    description: Add a feature\n"
+            "    spec: Add a hello function\n"
+            "    validation_checks:\n"
+            "      - name: file-exists\n"
+            "        command: 'true'\n"
+            "        timeout_seconds: 10\n"
+            "    tool_commands:\n"
+            "      fake-tool: \"echo 'Total input tokens: 12,000' && echo 'Total output tokens: 6,000'\"\n"
+        )
+
+        # Execute
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "execute",
+                "--db", str(db_path),
+                "--suite-file", str(suite_file),
+                "--task", "add-feature",
+                "--tool", "fake-tool",
+                "--repo", str(repo),
+                "--parser", "claude-code",
+            ],
+        )
+        assert result.exit_code == 0, f"Failed: {result.output}"
+
+        # Verify the recorded data
+        result = cli_runner.invoke(
+            main,
+            [
+                "report", "scorecard",
+                "--db", str(db_path),
+                "--tool", "fake-tool",
+                "--input-price", "3.0",
+                "--output-price", "15.0",
+                "--format", "json",
+            ],
+        )
+        assert result.exit_code == 0
+        report = json.loads(result.output)
+        assert report["scorecard"]["total_runs"] == 1
+        assert report["scorecard"]["avg_total_tokens"] == 18_000
+        assert report["scorecard"]["avg_completion_score"] == 1.0
 
     def test_log_file_based_recording(self, cli_runner: CliRunner, tmp_path: Path):
         """Test the flow using a log file for token extraction."""
@@ -3433,7 +4011,7 @@ Expected: All tests PASS
 
 ```bash
 git add tests/test_integration.py
-git commit -m "feat: add end-to-end integration tests and performance smoke test"
+git commit -m "feat: add end-to-end integration tests covering automated and manual recording paths"
 ```
 
 ---
@@ -3461,7 +4039,9 @@ If coverage is below 80%, add targeted tests for uncovered paths.
 
 **Step 5: Final commit**
 
+Only commit if changes were made in Step 4:
+
 ```bash
-git add -A
+git add src/ tests/
 git commit -m "chore: finalize project setup and verify full test coverage"
 ```
