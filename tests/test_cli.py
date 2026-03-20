@@ -455,6 +455,321 @@ class TestReport:
         assert "aider" in result.output
 
 
+class TestRunRecordBoundary:
+    """Test Plan Tests 25: CLI run record rejects invalid input combinations."""
+
+    def test_record_requires_token_source(self, cli_runner: CliRunner, tmp_path: Path):
+        """Neither --log-file nor --input-tokens/--output-tokens provided."""
+        db_path = tmp_path / "test.db"
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "record",
+                "--db", str(db_path),
+                "--suite", "test-suite",
+                "--task", "task-1",
+                "--tool", "generic-tool",
+                "--lines-changed", "10",
+            ],
+        )
+        assert result.exit_code != 0
+
+    def test_record_rejects_partial_tokens(self, cli_runner: CliRunner, tmp_path: Path):
+        """Only --input-tokens but not --output-tokens."""
+        db_path = tmp_path / "test.db"
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "record",
+                "--db", str(db_path),
+                "--suite", "test-suite",
+                "--task", "task-1",
+                "--tool", "generic-tool",
+                "--input-tokens", "5000",
+                "--lines-changed", "10",
+            ],
+        )
+        assert result.exit_code != 0
+
+    def test_record_rejects_bad_validation_result_format(self, cli_runner: CliRunner, tmp_path: Path):
+        """--validation-result with no colon separator."""
+        db_path = tmp_path / "test.db"
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "record",
+                "--db", str(db_path),
+                "--suite", "test-suite",
+                "--task", "task-1",
+                "--tool", "generic-tool",
+                "--input-tokens", "5000",
+                "--output-tokens", "3000",
+                "--lines-changed", "10",
+                "--validation-result", "bad-format",
+            ],
+        )
+        assert result.exit_code != 0
+
+    def test_record_rejects_bad_phase_format(self, cli_runner: CliRunner, tmp_path: Path):
+        """--phase with incorrect format (not name:input:output)."""
+        db_path = tmp_path / "test.db"
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "record",
+                "--db", str(db_path),
+                "--suite", "test-suite",
+                "--task", "task-1",
+                "--tool", "generic-tool",
+                "--input-tokens", "5000",
+                "--output-tokens", "3000",
+                "--lines-changed", "10",
+                "--phase", "bad-format",
+            ],
+        )
+        assert result.exit_code != 0
+
+    def test_record_rejects_non_numeric_phase_tokens(self, cli_runner: CliRunner, tmp_path: Path):
+        """--phase with non-numeric token values."""
+        db_path = tmp_path / "test.db"
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "record",
+                "--db", str(db_path),
+                "--suite", "test-suite",
+                "--task", "task-1",
+                "--tool", "generic-tool",
+                "--input-tokens", "5000",
+                "--output-tokens", "3000",
+                "--lines-changed", "10",
+                "--phase", "planning:abc:def",
+            ],
+        )
+        assert result.exit_code != 0
+        # Should NOT be a raw ValueError — must be caught and wrapped
+        assert not isinstance(result.exception, ValueError), \
+            "ValueError should be caught and wrapped in click.ClickException"
+
+
+class TestRunExecuteBoundary:
+    """Test Plan Tests 26: CLI run execute rejects missing task ID and missing tool."""
+
+    def test_execute_rejects_nonexistent_task(self, cli_runner: CliRunner, tmp_path: Path):
+        """--task with a task ID that doesn't exist in the suite."""
+        import subprocess
+        suite_file = tmp_path / "suite.yaml"
+        suite_file.write_text(
+            "name: test-suite\n"
+            "description: Test suite\n"
+            "repo_url: https://github.com/example/repo\n"
+            "tasks:\n"
+            "  - id: task-1\n"
+            "    description: A task\n"
+            "    spec: Do something\n"
+            "    validation_checks: []\n"
+            "    tool_commands:\n"
+            "      fake-tool: \"echo hello\"\n"
+        )
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, capture_output=True)
+        (repo / "dummy.py").write_text("x\n")
+        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True)
+
+        db_path = tmp_path / "test.db"
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "execute",
+                "--db", str(db_path),
+                "--suite-file", str(suite_file),
+                "--task", "nonexistent-task",
+                "--tool", "fake-tool",
+                "--repo", str(repo),
+                "--parser", "claude-code",
+            ],
+        )
+        assert result.exit_code != 0
+        # Error goes to stderr when mix_stderr=False
+        all_output = (result.output or "") + (result.stderr_bytes.decode() if result.stderr_bytes else "")
+        assert "not found" in all_output.lower() or "nonexistent-task" in all_output.lower()
+
+    def test_execute_rejects_missing_tool_command(self, cli_runner: CliRunner, tmp_path: Path):
+        """Task has no tool_commands entry for the specified tool."""
+        import subprocess
+        suite_file = tmp_path / "suite.yaml"
+        suite_file.write_text(
+            "name: test-suite\n"
+            "description: Test suite\n"
+            "repo_url: https://github.com/example/repo\n"
+            "tasks:\n"
+            "  - id: task-1\n"
+            "    description: A task\n"
+            "    spec: Do something\n"
+            "    validation_checks: []\n"
+            "    tool_commands:\n"
+            "      other-tool: \"echo hello\"\n"
+        )
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, capture_output=True)
+        (repo / "dummy.py").write_text("x\n")
+        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True)
+
+        db_path = tmp_path / "test.db"
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "execute",
+                "--db", str(db_path),
+                "--suite-file", str(suite_file),
+                "--task", "task-1",
+                "--tool", "missing-tool",
+                "--repo", str(repo),
+                "--parser", "claude-code",
+            ],
+        )
+        assert result.exit_code != 0
+
+    def test_execute_handles_parse_error_gracefully(self, cli_runner: CliRunner, tmp_path: Path):
+        """Tool output that doesn't contain expected token lines produces clean error."""
+        import subprocess
+        suite_file = tmp_path / "suite.yaml"
+        suite_file.write_text(
+            "name: test-suite\n"
+            "description: Test suite\n"
+            "repo_url: https://github.com/example/repo\n"
+            "tasks:\n"
+            "  - id: task-1\n"
+            "    description: A task\n"
+            "    spec: Do something\n"
+            "    validation_checks: []\n"
+            "    tool_commands:\n"
+            "      bad-tool: \"echo 'no token info here'\"\n"
+        )
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, capture_output=True)
+        (repo / "dummy.py").write_text("x\n")
+        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True)
+
+        db_path = tmp_path / "test.db"
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "execute",
+                "--db", str(db_path),
+                "--suite-file", str(suite_file),
+                "--task", "task-1",
+                "--tool", "bad-tool",
+                "--repo", str(repo),
+                "--parser", "claude-code",
+            ],
+        )
+        # Should fail gracefully with ClickException, not raw ValueError
+        assert result.exit_code != 0
+        # result.exception should be SystemExit (from click.ClickException),
+        # NOT a raw ValueError
+        assert not isinstance(result.exception, ValueError), \
+            "ValueError should be caught and wrapped in click.ClickException"
+
+    def test_execute_handles_bad_phase_format(self, cli_runner: CliRunner, tmp_path: Path):
+        """--phase with non-numeric values in run execute produces clean error."""
+        import subprocess
+        suite_file = tmp_path / "suite.yaml"
+        suite_file.write_text(
+            "name: test-suite\n"
+            "description: Test suite\n"
+            "repo_url: https://github.com/example/repo\n"
+            "tasks:\n"
+            "  - id: task-1\n"
+            "    description: A task\n"
+            "    spec: Do something\n"
+            "    validation_checks: []\n"
+            "    tool_commands:\n"
+            "      fake-tool: \"echo 'Total input tokens: 5,000' && echo 'Total output tokens: 2,000'\"\n"
+        )
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, capture_output=True)
+        (repo / "dummy.py").write_text("x\n")
+        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True)
+
+        db_path = tmp_path / "test.db"
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "execute",
+                "--db", str(db_path),
+                "--suite-file", str(suite_file),
+                "--task", "task-1",
+                "--tool", "fake-tool",
+                "--repo", str(repo),
+                "--parser", "claude-code",
+                "--phase", "planning:abc:def",
+            ],
+        )
+        assert result.exit_code != 0
+        # Should NOT be a raw ValueError — must be caught and wrapped
+        assert not isinstance(result.exception, ValueError), \
+            "ValueError should be caught and wrapped in click.ClickException"
+
+
+class TestReadOnlyCommandsDbPath:
+    """Finding 6: Read-only commands should give clean errors when DB dir doesn't exist."""
+
+    def test_run_list_nonexistent_db_dir(self, cli_runner: CliRunner, tmp_path: Path):
+        """run list with a DB path in a non-existent directory gives a clean error."""
+        db_path = tmp_path / "nonexistent" / "subdir" / "test.db"
+        result = cli_runner.invoke(
+            main, ["run", "list", "--db", str(db_path)]
+        )
+        # Should either succeed with empty results (if dir is created) or give a clean error
+        # It should NOT crash with a raw OperationalError
+        assert not isinstance(result.exception, Exception) or isinstance(result.exception, SystemExit)
+
+    def test_report_scorecard_nonexistent_db_dir(self, cli_runner: CliRunner, tmp_path: Path):
+        """report scorecard with a DB path in a non-existent directory gives a clean error."""
+        db_path = tmp_path / "nonexistent" / "subdir" / "test.db"
+        result = cli_runner.invoke(
+            main, [
+                "report", "scorecard",
+                "--db", str(db_path),
+                "--tool", "claude-code",
+                "--input-price", "3.0",
+                "--output-price", "15.0",
+            ]
+        )
+        assert not isinstance(result.exception, Exception) or isinstance(result.exception, SystemExit)
+
+    def test_report_compare_nonexistent_db_dir(self, cli_runner: CliRunner, tmp_path: Path):
+        """report compare with a DB path in a non-existent directory gives a clean error."""
+        db_path = tmp_path / "nonexistent" / "subdir" / "test.db"
+        result = cli_runner.invoke(
+            main, [
+                "report", "compare",
+                "--db", str(db_path),
+                "--tools", "claude-code,aider",
+                "--input-price", "3.0",
+                "--output-price", "15.0",
+            ]
+        )
+        assert not isinstance(result.exception, Exception) or isinstance(result.exception, SystemExit)
+
+
 class TestParsers:
     def test_list_parsers(self, cli_runner: CliRunner):
         result = cli_runner.invoke(main, ["parsers", "list"])

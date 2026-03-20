@@ -230,15 +230,15 @@ class TestScorecard:
         )
         d = scorecard.to_dict()
         assert isinstance(d, dict)
-        assert "total_runs" in d
-        assert "avg_total_tokens" in d
-        assert "avg_completion_score" in d
-        assert "avg_efficiency_score" in d
-        assert "avg_tokens_per_loc" in d
-        assert "avg_cost" in d
-        assert "avg_fix_loop_overhead" in d
-        assert "avg_planning_to_execution_ratio" in d
-        assert "avg_duration_seconds" in d
+        # All 12 expected keys per test plan Test 37
+        expected_keys = {
+            "total_runs", "avg_total_tokens", "avg_input_tokens",
+            "avg_output_tokens", "avg_completion_score", "avg_tokens_per_loc",
+            "avg_efficiency_score", "avg_cost", "avg_fix_loop_overhead",
+            "avg_planning_to_execution_ratio", "full_pass_rate",
+            "avg_duration_seconds",
+        }
+        assert set(d.keys()) == expected_keys
 
     def test_scorecard_with_duration(self):
         r1 = _make_record(duration_seconds=30.0)

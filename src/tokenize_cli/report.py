@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Optional
 
 from rich.console import Console
 from rich.table import Table
@@ -76,14 +77,14 @@ def format_table_report(tool_name: str, scorecard: Scorecard) -> str:
     return console.export_text()
 
 
-def _fmt_optional_pct(value: float | None) -> str:
+def _fmt_optional_pct(value: Optional[float]) -> str:
     """Format an optional float as a percentage or N/A."""
     if value is None:
         return "N/A"
     return f"{value * 100:.1f}%"
 
 
-def _fmt_optional_seconds(value: float | None) -> str:
+def _fmt_optional_seconds(value: Optional[float]) -> str:
     """Format an optional duration in seconds or N/A."""
     if value is None:
         return "N/A"

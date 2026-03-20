@@ -225,6 +225,8 @@ class TestEndToEndWorkflow:
         assert result.exit_code == 0
         report = json.loads(result.output)
         assert report["scorecard"]["avg_total_tokens"] == 137_000
+        # No validation results were provided, so avg_completion_score should be null
+        assert report["scorecard"]["avg_completion_score"] is None
 
     def test_phase_recording(self, cli_runner: CliRunner, tmp_path: Path):
         """Test recording runs with phase breakdown data."""

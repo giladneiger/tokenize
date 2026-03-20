@@ -27,6 +27,17 @@ class TestDatabaseInit:
         Database(db_path)
         Database(db_path)  # Should not raise
 
+    def test_context_manager_closes_connection(self, tmp_path: Path):
+        """Database supports context manager protocol for proper resource cleanup."""
+        db_path = tmp_path / "test.db"
+        with Database(db_path) as db:
+            tables = db.list_tables()
+            assert "runs" in tables
+        # After exiting context, connection should be closed
+        # Verify by trying to use the closed connection
+        with pytest.raises(Exception):
+            db.list_tables()
+
 
 class TestSaveAndLoadRun:
     def _make_record(self, **overrides) -> RunRecord:

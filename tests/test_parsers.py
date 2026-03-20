@@ -3,7 +3,8 @@
 
 import pytest
 from pathlib import Path
-from tokenize_cli.parsers.base import TokenParser, TokenUsage
+from tokenize_cli.parsers.base import TokenParser
+from tokenize_cli.models import TokenUsage
 from tokenize_cli.parsers.claude_code import ClaudeCodeParser
 from tokenize_cli.parsers import ParserRegistry
 

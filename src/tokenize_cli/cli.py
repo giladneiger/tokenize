@@ -212,7 +212,10 @@ def run_execute(
         parser = ParserRegistry.get(effective_parser)
     except KeyError as e:
         raise click.ClickException(str(e))
-    token_usage = parser.parse(exec_result.output)
+    try:
+        token_usage = parser.parse(exec_result.output)
+    except ValueError as e:
+        raise click.ClickException(f"Failed to parse token usage: {e}")
 
     # Run validation checks
     click.echo(f"Running {len(task.validation_checks)} validation check(s)...")
@@ -230,7 +233,13 @@ def run_execute(
                 f"Invalid phase format '{phase_str}'. Expected 'name:input:output'"
             )
         name, inp, out = parts
-        phases[name] = TokenUsage(input_tokens=int(inp), output_tokens=int(out))
+        try:
+            phases[name] = TokenUsage(input_tokens=int(inp), output_tokens=int(out))
+        except ValueError:
+            raise click.ClickException(
+                f"Invalid phase token values in '{phase_str}'. "
+                f"Input and output must be integers."
+            )
 
     # Assemble and save
     record = record_run(
@@ -462,7 +471,13 @@ def run_record(
                 f"Invalid phase format '{phase_str}'. Expected 'name:input:output'"
             )
         name, inp, out = parts
-        phases[name] = TokenUsage(input_tokens=int(inp), output_tokens=int(out))
+        try:
+            phases[name] = TokenUsage(input_tokens=int(inp), output_tokens=int(out))
+        except ValueError:
+            raise click.ClickException(
+                f"Invalid phase token values in '{phase_str}'. "
+                f"Input and output must be integers."
+            )
 
     # Parse validation results
     validation_results: list[ValidationResult] = []
@@ -508,6 +523,7 @@ def run_record(
 @click.option("--format", "fmt", type=click.Choice(["text", "json"]), default="text")
 def run_list(db_path: str, suite_name: Optional[str], tool_name: Optional[str], fmt: str) -> None:
     """List recorded benchmark runs."""
+    _ensure_parent(Path(db_path))
     db = Database(Path(db_path))
     runs = db.list_runs(suite_name=suite_name, tool_name=tool_name)
 
@@ -571,6 +587,7 @@ def report_scorecard(
     fmt: str,
 ) -> None:
     """Generate a scorecard for a specific tool."""
+    _ensure_parent(Path(db_path))
     db = Database(Path(db_path))
     runs = db.list_runs(suite_name=suite_name, tool_name=tool_name)
 
@@ -602,6 +619,7 @@ def report_compare(
     fmt: str,
 ) -> None:
     """Compare scorecards across multiple tools."""
+    _ensure_parent(Path(db_path))
     db = Database(Path(db_path))
     tool_names = [t.strip() for t in tools.split(",")]
 
