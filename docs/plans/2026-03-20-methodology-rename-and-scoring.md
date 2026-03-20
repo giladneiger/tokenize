@@ -68,7 +68,7 @@
 - Reports display judge scores when present, "N/A" when absent
 - CLI: `--judge-command` option on `run execute` and `run execute-suite` (optional; no judge if omitted)
 - Error handling: `run_judge` returns `None` on any failure and appends warning strings to a `warnings` list that it returns alongside the result. The CLI layer is responsible for displaying these warnings via `click.echo(..., err=True)`. This keeps `runner.py` free of Click imports, consistent with the existing architecture where `runner.py` is a pure logic module with no presentation dependencies.
-- Specific failure modes: command not found → `None` + warning, non-zero exit → `None` + warning, invalid JSON → `None` + warning, timeout → `None` + warning. Errors do NOT abort the run — the run is still recorded without judge scores.
+- Specific failure modes: non-zero exit (including command-not-found, which the shell reports as exit code 127) → `None` + warning, invalid JSON → `None` + warning, timeout → `None` + warning. Errors do NOT abort the run — the run is still recorded without judge scores.
 - Score validation: parsed scores are validated to be in the 0-10 range. Values outside this range cause `run_judge` to return `None` with a warning, since they indicate a malformed judge response.
 - `run record` gets `--judge-completeness`, `--judge-correctness`, `--judge-code-quality` options for manual recording
 - The judge feature is entirely optional — if no `--judge-command` is provided, the step is skipped and `judge_scores` is `None`
@@ -851,8 +851,6 @@ def run_judge(
             text=True,
             timeout=judge_config.timeout_seconds,
         )
-    except FileNotFoundError:
-        return JudgeResult(scores=None, warnings=["Judge command not found, skipping judge step"])
     except subprocess.TimeoutExpired:
         return JudgeResult(
             scores=None,
