@@ -254,8 +254,8 @@ def run_execute(
     )
 
     _ensure_parent(Path(db_path))
-    db = Database(Path(db_path))
-    run_id = db.save_run(record)
+    with Database(Path(db_path)) as db:
+        run_id = db.save_run(record)
 
     # Report results
     passed = sum(1 for v in validation_results if v.passed)
@@ -318,84 +318,83 @@ def run_execute_suite(
         raise click.ClickException(str(e))
 
     _ensure_parent(Path(db_path))
-    db = Database(Path(db_path))
-
     results_summary: list[dict] = []
 
-    for task in suite_def.tasks:
-        if tool_name not in task.tool_commands:
-            click.echo(f"Skipping task '{task.id}' — no command for tool '{tool_name}'")
-            continue
+    with Database(Path(db_path)) as db:
+        for task in suite_def.tasks:
+            if tool_name not in task.tool_commands:
+                click.echo(f"Skipping task '{task.id}' — no command for tool '{tool_name}'")
+                continue
 
-        click.echo(f"\n--- Executing task '{task.id}' with {tool_name} ---")
+            click.echo(f"\n--- Executing task '{task.id}' with {tool_name} ---")
 
-        # Record git baseline
-        baseline_result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-        )
-        if baseline_result.returncode != 0:
-            click.echo(f"  ERROR: Failed to get git baseline: {baseline_result.stderr}", err=True)
-            continue
-        baseline_sha = baseline_result.stdout.strip()
-
-        # Execute the tool
-        try:
-            exec_result = execute_tool(
-                task=task,
-                tool_name=tool_name,
-                cwd=repo,
-                timeout_seconds=timeout_seconds,
+            # Record git baseline
+            baseline_result = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
             )
-        except (ValueError, TimeoutError) as e:
-            click.echo(f"  ERROR: {e}", err=True)
-            continue
+            if baseline_result.returncode != 0:
+                click.echo(f"  ERROR: Failed to get git baseline: {baseline_result.stderr}", err=True)
+                continue
+            baseline_sha = baseline_result.stdout.strip()
 
-        # Parse token usage
-        try:
-            token_usage = parser.parse(exec_result.output)
-        except ValueError as e:
-            click.echo(f"  ERROR: Failed to parse tokens: {e}", err=True)
-            continue
+            # Execute the tool
+            try:
+                exec_result = execute_tool(
+                    task=task,
+                    tool_name=tool_name,
+                    cwd=repo,
+                    timeout_seconds=timeout_seconds,
+                )
+            except (ValueError, TimeoutError) as e:
+                click.echo(f"  ERROR: {e}", err=True)
+                continue
 
-        # Run validation checks
-        validation_results = run_validation_checks(task.validation_checks, cwd=repo)
+            # Parse token usage
+            try:
+                token_usage = parser.parse(exec_result.output)
+            except ValueError as e:
+                click.echo(f"  ERROR: Failed to parse tokens: {e}", err=True)
+                continue
 
-        # Count lines changed
-        lines_changed = count_lines_changed(repo, baseline_sha)
+            # Run validation checks
+            validation_results = run_validation_checks(task.validation_checks, cwd=repo)
 
-        # Assemble and save
-        record = record_run(
-            suite_name=suite_def.name,
-            task_id=task.id,
-            tool_name=tool_name,
-            token_usage=token_usage,
-            lines_changed=lines_changed,
-            validation_results=validation_results,
-            phases={},
-            duration_seconds=exec_result.duration_seconds,
-        )
-        run_id = db.save_run(record)
+            # Count lines changed
+            lines_changed = count_lines_changed(repo, baseline_sha)
 
-        passed = sum(1 for v in validation_results if v.passed)
-        total_checks = len(validation_results)
-        click.echo(
-            f"  Recorded (ID: {run_id[:8]}): "
-            f"tokens={token_usage.total_tokens:,}  "
-            f"LOC={lines_changed}  "
-            f"time={exec_result.duration_seconds:.1f}s  "
-            f"checks={passed}/{total_checks}"
-        )
-        results_summary.append({
-            "task_id": task.id,
-            "total_tokens": token_usage.total_tokens,
-            "lines_changed": lines_changed,
-            "duration": exec_result.duration_seconds,
-            "checks_passed": passed,
-            "checks_total": total_checks,
-        })
+            # Assemble and save
+            record = record_run(
+                suite_name=suite_def.name,
+                task_id=task.id,
+                tool_name=tool_name,
+                token_usage=token_usage,
+                lines_changed=lines_changed,
+                validation_results=validation_results,
+                phases={},
+                duration_seconds=exec_result.duration_seconds,
+            )
+            run_id = db.save_run(record)
+
+            passed = sum(1 for v in validation_results if v.passed)
+            total_checks = len(validation_results)
+            click.echo(
+                f"  Recorded (ID: {run_id[:8]}): "
+                f"tokens={token_usage.total_tokens:,}  "
+                f"LOC={lines_changed}  "
+                f"time={exec_result.duration_seconds:.1f}s  "
+                f"checks={passed}/{total_checks}"
+            )
+            results_summary.append({
+                "task_id": task.id,
+                "total_tokens": token_usage.total_tokens,
+                "lines_changed": lines_changed,
+                "duration": exec_result.duration_seconds,
+                "checks_passed": passed,
+                "checks_total": total_checks,
+            })
 
     # Print summary
     click.echo(f"\n=== Suite '{suite_def.name}' complete ===")
@@ -511,8 +510,8 @@ def run_record(
     )
 
     _ensure_parent(Path(db_path))
-    db = Database(Path(db_path))
-    run_id = db.save_run(record)
+    with Database(Path(db_path)) as db:
+        run_id = db.save_run(record)
     click.echo(f"Run recorded (ID: {run_id})")
 
 
@@ -523,9 +522,11 @@ def run_record(
 @click.option("--format", "fmt", type=click.Choice(["text", "json"]), default="text")
 def run_list(db_path: str, suite_name: Optional[str], tool_name: Optional[str], fmt: str) -> None:
     """List recorded benchmark runs."""
-    _ensure_parent(Path(db_path))
-    db = Database(Path(db_path))
-    runs = db.list_runs(suite_name=suite_name, tool_name=tool_name)
+    if not Path(db_path).exists():
+        click.echo("No runs recorded yet.")
+        return
+    with Database(Path(db_path)) as db:
+        runs = db.list_runs(suite_name=suite_name, tool_name=tool_name)
 
     if fmt == "json":
         data = [
@@ -587,9 +588,11 @@ def report_scorecard(
     fmt: str,
 ) -> None:
     """Generate a scorecard for a specific tool."""
-    _ensure_parent(Path(db_path))
-    db = Database(Path(db_path))
-    runs = db.list_runs(suite_name=suite_name, tool_name=tool_name)
+    if not Path(db_path).exists():
+        click.echo("No runs recorded yet.")
+        return
+    with Database(Path(db_path)) as db:
+        runs = db.list_runs(suite_name=suite_name, tool_name=tool_name)
 
     if not runs:
         raise click.ClickException(f"No runs found for tool '{tool_name}'")
@@ -619,15 +622,17 @@ def report_compare(
     fmt: str,
 ) -> None:
     """Compare scorecards across multiple tools."""
-    _ensure_parent(Path(db_path))
-    db = Database(Path(db_path))
+    if not Path(db_path).exists():
+        click.echo("No runs recorded yet.")
+        return
     tool_names = [t.strip() for t in tools.split(",")]
 
     scorecards = {}
-    for tool_name in tool_names:
-        runs = db.list_runs(suite_name=suite_name, tool_name=tool_name)
-        if runs:
-            scorecards[tool_name] = compute_scorecard(runs, input_price, output_price)
+    with Database(Path(db_path)) as db:
+        for tool_name in tool_names:
+            runs = db.list_runs(suite_name=suite_name, tool_name=tool_name)
+            if runs:
+                scorecards[tool_name] = compute_scorecard(runs, input_price, output_price)
 
     if not scorecards:
         raise click.ClickException("No runs found for any of the specified tools")
