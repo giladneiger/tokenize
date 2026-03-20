@@ -67,9 +67,12 @@
 - Scorecard gains `avg_judge_completeness`, `avg_judge_correctness`, `avg_judge_code_quality` (all `Optional[float]`)
 - Reports display judge scores when present, "N/A" when absent
 - CLI: `--judge-command` option on `run execute` and `run execute-suite` (optional; no judge if omitted)
-- Error handling: command not found → clean `click.ClickException`, non-zero exit → `judge_scores = None` with warning, invalid JSON → `judge_scores = None` with warning, timeout → `judge_scores = None` with warning. Errors do NOT abort the run — the run is still recorded without judge scores.
+- Error handling: `run_judge` returns `None` on any failure and appends warning strings to a `warnings` list that it returns alongside the result. The CLI layer is responsible for displaying these warnings via `click.echo(..., err=True)`. This keeps `runner.py` free of Click imports, consistent with the existing architecture where `runner.py` is a pure logic module with no presentation dependencies.
+- Specific failure modes: command not found → `None` + warning, non-zero exit → `None` + warning, invalid JSON → `None` + warning, timeout → `None` + warning. Errors do NOT abort the run — the run is still recorded without judge scores.
+- Score validation: parsed scores are validated to be in the 0-10 range. Values outside this range cause `run_judge` to return `None` with a warning, since they indicate a malformed judge response.
 - `run record` gets `--judge-completeness`, `--judge-correctness`, `--judge-code-quality` options for manual recording
 - The judge feature is entirely optional — if no `--judge-command` is provided, the step is skipped and `judge_scores` is `None`
+- **Argument length caveat:** The prompt (spec + diff) is passed as a shell argument via `shlex.quote`. For very large diffs this could exceed OS argument length limits (~256KB on macOS). This is acceptable for the initial implementation because typical task diffs are well within limits, and the `claude -p` command expects the prompt as an argument. If this becomes a problem in practice, a future enhancement could write the prompt to a temp file.
 
 ### Decision 4: Judge prompt construction
 
@@ -123,7 +126,7 @@ tokenize/
 │       ├── models.py                 # ValidationCheck.weight, JudgeScores, JudgeConfig, RunRecord.judge_scores
 │       ├── db.py                     # Schema: methodology_name column, judge score columns
 │       ├── suite.py                  # Parse weight field, reject negative weights
-│       ├── runner.py                 # run_judge(), build_judge_prompt()
+│       ├── runner.py                 # JudgeResult, run_judge(), build_judge_prompt(), get_git_diff()
 │       ├── parsers/
 │       │   ├── __init__.py           # Registry uses methodology_name
 │       │   ├── base.py              # TokenParser.methodology_name
@@ -744,10 +747,22 @@ def run_validation_checks(
     return results
 ```
 
-### Step 3: Add `build_judge_prompt` and `run_judge` functions
+### Step 3: Add `build_judge_prompt`, `run_judge`, and `JudgeResult` to runner.py
+
+**Architectural note:** `runner.py` currently has no dependency on Click, and this must stay that way. The runner is a logic/domain module; presentation concerns (printing warnings) belong in the CLI layer. Therefore `run_judge` returns a `JudgeResult` dataclass containing both the optional scores and a list of warning strings. The CLI layer is responsible for displaying these warnings.
 
 ```python
+import json
 from tokenize_cli.models import JudgeConfig, JudgeScores
+
+
+@dataclass
+class JudgeResult:
+    """Result of running the LLM judge."""
+
+    scores: Optional[JudgeScores]
+    warnings: list[str]
+
 
 def build_judge_prompt(spec: str, diff: str) -> str:
     """Build the prompt for the LLM judge.
@@ -798,7 +813,7 @@ def run_judge(
     judge_config: JudgeConfig,
     spec: str,
     diff: str,
-) -> Optional[JudgeScores]:
+) -> JudgeResult:
     """Execute the LLM judge and parse its scores.
 
     Args:
@@ -807,8 +822,8 @@ def run_judge(
         diff: The git diff of changes.
 
     Returns:
-        JudgeScores if the judge succeeded, None otherwise.
-        Errors are printed as warnings but do not raise exceptions.
+        JudgeResult with scores (or None on failure) and any warning messages.
+        This function never raises — all errors are captured as warnings.
     """
     prompt = build_judge_prompt(spec, diff)
     command = judge_config.command_template.replace("{prompt}", shlex.quote(prompt))
@@ -822,49 +837,49 @@ def run_judge(
             timeout=judge_config.timeout_seconds,
         )
     except FileNotFoundError:
-        click.echo("  WARNING: Judge command not found, skipping judge step", err=True)
-        return None
+        return JudgeResult(scores=None, warnings=["Judge command not found, skipping judge step"])
     except subprocess.TimeoutExpired:
-        click.echo(
-            f"  WARNING: Judge timed out after {judge_config.timeout_seconds}s, "
-            f"skipping judge scores",
-            err=True,
+        return JudgeResult(
+            scores=None,
+            warnings=[f"Judge timed out after {judge_config.timeout_seconds}s, skipping judge scores"],
         )
-        return None
 
     if proc.returncode != 0:
-        click.echo(
-            f"  WARNING: Judge command exited with code {proc.returncode}, "
-            f"skipping judge scores",
-            err=True,
+        return JudgeResult(
+            scores=None,
+            warnings=[f"Judge command exited with code {proc.returncode}, skipping judge scores"],
         )
-        return None
 
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        click.echo(
-            "  WARNING: Judge returned invalid JSON, skipping judge scores",
-            err=True,
-        )
-        return None
+        return JudgeResult(scores=None, warnings=["Judge returned invalid JSON, skipping judge scores"])
 
     try:
-        return JudgeScores(
-            completeness=float(data["completeness"]),
-            correctness=float(data["correctness"]),
-            code_quality=float(data["code_quality"]),
-        )
+        completeness = float(data["completeness"])
+        correctness = float(data["correctness"])
+        code_quality = float(data["code_quality"])
     except (KeyError, TypeError, ValueError):
-        click.echo(
-            "  WARNING: Judge JSON missing required fields or invalid values, "
-            "skipping judge scores",
-            err=True,
+        return JudgeResult(
+            scores=None,
+            warnings=["Judge JSON missing required fields or invalid values, skipping judge scores"],
         )
-        return None
+
+    # Validate scores are in the expected 0-10 range
+    for name, value in [("completeness", completeness), ("correctness", correctness), ("code_quality", code_quality)]:
+        if not (0 <= value <= 10):
+            return JudgeResult(
+                scores=None,
+                warnings=[f"Judge score '{name}' = {value} is outside 0-10 range, skipping judge scores"],
+            )
+
+    return JudgeResult(
+        scores=JudgeScores(completeness=completeness, correctness=correctness, code_quality=code_quality),
+        warnings=[],
+    )
 ```
 
-Note: `run_judge` imports `click` and `json` at the module level. This is acceptable — `click` is already a dependency, and this function needs to print warnings.
+Note: `run_judge` imports only `json` at module level (already in stdlib). It does NOT import `click` — all warnings are returned as data, and the CLI layer in `cli.py` is responsible for printing them via `click.echo(..., err=True)`. This preserves the clean separation where `runner.py` is a pure logic module.
 
 ### Step 4: Update tests in `test_runner.py`
 
@@ -873,6 +888,9 @@ Rename:
 - All `tool_name=` kwargs → `methodology_name=`
 - All `tool_commands=` → `methodology_commands=`
 - Error match strings: `"No tool command"` → `"No methodology command"`
+
+Add new imports: `from tokenize_cli.runner import build_judge_prompt, run_judge, JudgeResult`
+Add new imports: `from tokenize_cli.models import JudgeConfig, JudgeScores`
 
 Add new tests:
 
@@ -898,43 +916,60 @@ class TestRunJudge:
             timeout_seconds=10,
         )
         # Note: the command ignores {prompt} and just echoes JSON
-        scores = run_judge(config, "spec", "diff")
-        assert scores is not None
-        assert scores.completeness == 8.0
-        assert scores.correctness == 9.0
-        assert scores.code_quality == 7.0
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is not None
+        assert result.warnings == []
+        assert result.scores.completeness == 8.0
+        assert result.scores.correctness == 9.0
+        assert result.scores.code_quality == 7.0
 
     def test_judge_invalid_json(self):
         config = JudgeConfig(
             command_template="echo 'not json'",
             timeout_seconds=10,
         )
-        scores = run_judge(config, "spec", "diff")
-        assert scores is None
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is None
+        assert len(result.warnings) == 1
+        assert "invalid JSON" in result.warnings[0]
 
     def test_judge_nonzero_exit(self):
         config = JudgeConfig(
             command_template="exit 1",
             timeout_seconds=10,
         )
-        scores = run_judge(config, "spec", "diff")
-        assert scores is None
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is None
+        assert len(result.warnings) == 1
 
     def test_judge_timeout(self):
         config = JudgeConfig(
             command_template="sleep 60",
             timeout_seconds=1,
         )
-        scores = run_judge(config, "spec", "diff")
-        assert scores is None
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is None
+        assert len(result.warnings) == 1
+        assert "timed out" in result.warnings[0].lower()
 
     def test_judge_missing_fields(self):
         config = JudgeConfig(
             command_template="echo '{\"completeness\": 8}'",
             timeout_seconds=10,
         )
-        scores = run_judge(config, "spec", "diff")
-        assert scores is None
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is None
+        assert len(result.warnings) == 1
+
+    def test_judge_score_out_of_range(self):
+        config = JudgeConfig(
+            command_template="echo '{\"completeness\": 15, \"correctness\": 9, \"code_quality\": 7}'",
+            timeout_seconds=10,
+        )
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is None
+        assert len(result.warnings) == 1
+        assert "outside 0-10 range" in result.warnings[0]
 
 
 class TestRunValidationChecksWeight:
@@ -1175,7 +1210,8 @@ Global renames in `cli.py`:
 - All calls to `db.list_runs(tool_name=...)` → `db.list_runs(methodology_name=...)`
 - All calls to `record_run(tool_name=...)` → `record_run(methodology_name=...)`
 - CLI display messages: `f"Executing {tool_name}"` → `f"Executing {methodology_name}"`
-- Help text: references to "tool" → "methodology"
+- Help text and error messages: references to "tool" → "methodology" (e.g., `"No runs found for tool"` → `"No runs found for methodology"`, `"No parser registered for tool"` → `"No parser registered for methodology"`, etc.)
+- Update import block: `execute_tool` → `execute_methodology`, add `run_judge`, `get_git_diff`
 
 Specific renames by command:
 
@@ -1231,7 +1267,10 @@ if judge_command:
     from tokenize_cli.models import JudgeConfig
     judge_config = JudgeConfig(command_template=judge_command)
     diff = get_git_diff(repo, baseline_sha)
-    judge_scores = run_judge(judge_config, task.spec, diff)
+    judge_result = run_judge(judge_config, task.spec, diff)
+    judge_scores = judge_result.scores
+    for warning in judge_result.warnings:
+        click.echo(f"  WARNING: {warning}", err=True)
 else:
     judge_scores = None
 ```
@@ -1277,16 +1316,24 @@ And in text mode:
 f"methodology={r.methodology_name}  tokens=..."
 ```
 
-### Step 5: Update `suite show` text output
+### Step 5: Update `suite show` text and JSON output
 
+Text output — rename "Tool" to "Methodology" and include weight:
 ```python
 if task.methodology_commands:
     for methodology, cmd in task.methodology_commands.items():
         click.echo(f"    Methodology [{methodology}]: {cmd}")
+for check in task.validation_checks:
+    weight_str = f" (weight: {check.weight})" if check.weight != 1.0 else ""
+    click.echo(f"    Check: {check.name} -> {check.command}{weight_str}")
 ```
 
-And in JSON output:
+JSON output — include weight in validation checks and rename key:
 ```python
+"validation_checks": [
+    {"name": c.name, "command": c.command, "weight": c.weight}
+    for c in t.validation_checks
+],
 "methodology_commands": t.methodology_commands,
 ```
 
@@ -1461,7 +1508,7 @@ Recommended serial order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 
 | `src/tokenize_cli/parsers/base.py` | `tool_name` → `methodology_name` |
 | `src/tokenize_cli/parsers/claude_code.py` | `tool_name` → `methodology_name` |
 | `src/tokenize_cli/parsers/__init__.py` | Registry uses `methodology_name` |
-| `src/tokenize_cli/runner.py` | Rename, add judge functions, propagate weights |
+| `src/tokenize_cli/runner.py` | Rename, add JudgeResult/build_judge_prompt/run_judge/get_git_diff, propagate weights |
 | `src/tokenize_cli/metrics.py` | Scorecard gains judge fields |
 | `src/tokenize_cli/report.py` | Rename, add judge display |
 | `src/tokenize_cli/cli.py` | Rename flags, add judge options |
