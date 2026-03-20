@@ -690,7 +690,7 @@ if methodology_name not in task.methodology_commands:
 
 Update `command_template = task.methodology_commands[methodology_name]`.
 
-In `record_run`, rename `tool_name` parameter to `methodology_name`:
+In `record_run`, rename `tool_name` parameter to `methodology_name` and add `judge_scores`:
 ```python
 def record_run(
     suite_name: str,
@@ -703,6 +703,21 @@ def record_run(
     duration_seconds: Optional[float] = None,
     judge_scores: Optional[JudgeScores] = None,
 ) -> RunRecord:
+```
+
+Update the `RunRecord(...)` constructor inside `record_run` to pass `judge_scores` through:
+```python
+    return RunRecord(
+        suite_name=suite_name,
+        task_id=task_id,
+        methodology_name=methodology_name,
+        token_usage=token_usage,
+        lines_changed=lines_changed,
+        validation_results=validation_results,
+        phases=phases,
+        duration_seconds=duration_seconds,
+        judge_scores=judge_scores,
+    )
 ```
 
 ### Step 2: Update `run_validation_checks` to propagate weights
@@ -889,8 +904,9 @@ Rename:
 - All `tool_commands=` → `methodology_commands=`
 - Error match strings: `"No tool command"` → `"No methodology command"`
 
-Add new imports: `from tokenize_cli.runner import build_judge_prompt, run_judge, JudgeResult`
+Add new imports: `from tokenize_cli.runner import build_judge_prompt, run_judge, get_git_diff, JudgeResult`
 Add new imports: `from tokenize_cli.models import JudgeConfig, JudgeScores`
+Add `import subprocess` if not already present (needed for `TestGetGitDiff` setup).
 
 Add new tests:
 
@@ -970,6 +986,43 @@ class TestRunJudge:
         assert result.scores is None
         assert len(result.warnings) == 1
         assert "outside 0-10 range" in result.warnings[0]
+
+
+class TestGetGitDiff:
+    def test_returns_diff_text(self, tmp_path: Path):
+        """get_git_diff returns the diff between baseline and HEAD."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, capture_output=True)
+        (repo / "file.py").write_text("line1\n")
+        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True)
+        baseline = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True
+        ).stdout.strip()
+        (repo / "file.py").write_text("line1\nline2\n")
+        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add line"], cwd=repo, capture_output=True)
+        diff = get_git_diff(repo, baseline)
+        assert "+line2" in diff
+
+    def test_returns_empty_for_no_changes(self, tmp_path: Path):
+        """get_git_diff returns empty string when HEAD matches baseline."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, capture_output=True)
+        (repo / "file.py").write_text("line1\n")
+        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True)
+        baseline = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True
+        ).stdout.strip()
+        diff = get_git_diff(repo, baseline)
+        assert diff.strip() == ""
 
 
 class TestRunValidationChecksWeight:
@@ -1211,7 +1264,8 @@ Global renames in `cli.py`:
 - All calls to `record_run(tool_name=...)` → `record_run(methodology_name=...)`
 - CLI display messages: `f"Executing {tool_name}"` → `f"Executing {methodology_name}"`
 - Help text and error messages: references to "tool" → "methodology" (e.g., `"No runs found for tool"` → `"No runs found for methodology"`, `"No parser registered for tool"` → `"No parser registered for methodology"`, etc.)
-- Update import block: `execute_tool` → `execute_methodology`, add `run_judge`, `get_git_diff`
+- Update import block: `execute_tool` → `execute_methodology`, add `run_judge`, `get_git_diff` from `tokenize_cli.runner`
+- Add `JudgeScores` to `from tokenize_cli.models import ...`
 
 Specific renames by command:
 
@@ -1255,13 +1309,14 @@ methodology_names = [m.strip() for m in methodologies.split(",")]
 
 ### Step 2: Add `--judge-command` to `run execute` and `run execute-suite`
 
+Add the same Click option to both commands:
 ```python
 @click.option("--judge-command", default=None,
               help="Shell command template for LLM judge (use {prompt} placeholder). "
                    "If omitted, judge step is skipped.")
 ```
 
-In the function body, after validation checks and line counting, if `judge_command` is provided:
+**In `run_execute` function body** — after validation checks and line counting, if `judge_command` is provided:
 ```python
 if judge_command:
     from tokenize_cli.models import JudgeConfig
@@ -1277,6 +1332,41 @@ else:
 
 Pass `judge_scores` to `record_run(...)`.
 
+**In `run_execute_suite` function body** — the same judge logic applies per-task inside the task loop. After validation checks and line counting for each task, add:
+```python
+            # Run judge (if configured)
+            judge_scores = None
+            if judge_command:
+                from tokenize_cli.models import JudgeConfig
+                judge_config = JudgeConfig(command_template=judge_command)
+                diff = get_git_diff(repo, baseline_sha)
+                judge_result = run_judge(judge_config, task.spec, diff)
+                judge_scores = judge_result.scores
+                for warning in judge_result.warnings:
+                    click.echo(f"  WARNING: {warning}", err=True)
+```
+
+Pass `judge_scores` to `record_run(...)` within the per-task loop. Also update the per-task summary log line to include judge scores when present:
+```python
+            judge_str = ""
+            if judge_scores:
+                judge_str = (
+                    f"  judge={judge_scores.completeness:.0f}/"
+                    f"{judge_scores.correctness:.0f}/"
+                    f"{judge_scores.code_quality:.0f}"
+                )
+            click.echo(
+                f"  Recorded (ID: {run_id[:8]}): "
+                f"tokens={token_usage.total_tokens:,}  "
+                f"LOC={lines_changed}  "
+                f"time={exec_result.duration_seconds:.1f}s  "
+                f"checks={passed}/{total_checks}"
+                + judge_str
+            )
+```
+
+Add `judge_command` to the `run_execute_suite` function signature (it comes from the Click option).
+
 ### Step 3: Add manual judge score options to `run record`
 
 ```python
@@ -1288,7 +1378,9 @@ Pass `judge_scores` to `record_run(...)`.
               help="Manual judge code quality score (0-10)")
 ```
 
-In the function body:
+Add `judge_completeness`, `judge_correctness`, `judge_code_quality` to the function signature.
+
+In the function body, before building the `RunRecord`:
 ```python
 judge_scores = None
 if any(s is not None for s in [judge_completeness, judge_correctness, judge_code_quality]):
@@ -1303,6 +1395,23 @@ if any(s is not None for s in [judge_completeness, judge_correctness, judge_code
         code_quality=judge_code_quality,
     )
 ```
+
+Update the `RunRecord(...)` constructor in `run_record` to include `judge_scores`:
+```python
+    record = RunRecord(
+        suite_name=suite_name,
+        task_id=task_id,
+        methodology_name=methodology_name,
+        token_usage=token_usage,
+        lines_changed=lines_changed,
+        validation_results=validation_results,
+        phases=phases,
+        duration_seconds=duration_seconds,
+        judge_scores=judge_scores,
+    )
+```
+
+Add `JudgeScores` to the import block: `from tokenize_cli.models import TokenUsage, RunRecord, ValidationResult, JudgeScores`.
 
 ### Step 4: Update `run list` JSON output
 
