@@ -12,7 +12,7 @@ import click
 from tokenize_cli import __version__
 from tokenize_cli.db import Database
 from tokenize_cli.metrics import compute_scorecard
-from tokenize_cli.models import TokenUsage, RunRecord, ValidationResult, JudgeScores
+from tokenize_cli.models import TokenUsage, RunRecord, ValidationResult, JudgeScores, JudgeConfig
 from tokenize_cli.parsers import ParserRegistry
 from tokenize_cli.report import (
     format_json_report,
@@ -252,7 +252,6 @@ def run_execute(
     # Run judge (if configured)
     judge_scores = None
     if judge_command:
-        from tokenize_cli.models import JudgeConfig
         judge_config = JudgeConfig(command_template=judge_command)
         diff = get_git_diff(repo, baseline_sha)
         judge_result = run_judge(judge_config, task.spec, diff)
@@ -393,7 +392,6 @@ def run_execute_suite(
             # Run judge (if configured)
             judge_scores = None
             if judge_command:
-                from tokenize_cli.models import JudgeConfig
                 judge_config = JudgeConfig(command_template=judge_command)
                 diff = get_git_diff(repo, baseline_sha)
                 judge_result = run_judge(judge_config, task.spec, diff)
@@ -560,6 +558,15 @@ def run_record(
                 "All three judge scores must be provided together: "
                 "--judge-completeness, --judge-correctness, --judge-code-quality"
             )
+        for name, value in [
+            ("--judge-completeness", judge_completeness),
+            ("--judge-correctness", judge_correctness),
+            ("--judge-code-quality", judge_code_quality),
+        ]:
+            if not (0 <= value <= 10):
+                raise click.ClickException(
+                    f"{name} must be between 0 and 10 (got {value})"
+                )
         judge_scores = JudgeScores(
             completeness=judge_completeness,
             correctness=judge_correctness,
