@@ -66,28 +66,38 @@ def load_suite(path: Path) -> SuiteDefinition:
                 raise SuiteLoadError(
                     f"Task {i}, check {j} missing 'name' or 'command'"
                 )
+            weight = check_raw.get("weight", 1.0)
+            if not isinstance(weight, (int, float)):
+                raise SuiteLoadError(
+                    f"Task {i}, check {j} 'weight' must be a number"
+                )
+            if weight < 0:
+                raise SuiteLoadError(
+                    f"Task {i}, check {j} 'weight' must not be negative (got {weight})"
+                )
             checks.append(
                 ValidationCheck(
                     name=check_raw["name"],
                     command=check_raw["command"],
                     timeout_seconds=check_raw.get("timeout_seconds", 300),
+                    weight=float(weight),
                 )
             )
 
-        # Parse tool_commands — optional mapping of tool_name -> shell command
-        tool_commands: dict[str, str] = {}
-        if "tool_commands" in task_raw:
-            raw_tc = task_raw["tool_commands"]
-            if not isinstance(raw_tc, dict):
+        # Parse methodology_commands — optional mapping of methodology_name -> shell command
+        methodology_commands: dict[str, str] = {}
+        if "methodology_commands" in task_raw:
+            raw_mc = task_raw["methodology_commands"]
+            if not isinstance(raw_mc, dict):
                 raise SuiteLoadError(
-                    f"Task {i} 'tool_commands' must be a mapping"
+                    f"Task {i} 'methodology_commands' must be a mapping"
                 )
-            for tool_name, cmd in raw_tc.items():
+            for methodology_name, cmd in raw_mc.items():
                 if not isinstance(cmd, str):
                     raise SuiteLoadError(
-                        f"Task {i}, tool_commands['{tool_name}'] must be a string"
+                        f"Task {i}, methodology_commands['{methodology_name}'] must be a string"
                     )
-                tool_commands[tool_name] = cmd
+                methodology_commands[methodology_name] = cmd
 
         tasks.append(
             TaskDefinition(
@@ -95,7 +105,7 @@ def load_suite(path: Path) -> SuiteDefinition:
                 description=task_raw["description"],
                 spec=task_raw["spec"],
                 validation_checks=checks,
-                tool_commands=tool_commands,
+                methodology_commands=methodology_commands,
             )
         )
 

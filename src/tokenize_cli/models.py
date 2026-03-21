@@ -32,6 +32,7 @@ class ValidationCheck:
     name: str
     command: str
     timeout_seconds: int = 300
+    weight: float = 1.0
 
 
 @dataclass
@@ -39,19 +40,19 @@ class TaskDefinition:
     """A single benchmark task within a suite.
 
     Attributes:
-        tool_commands: Mapping of tool_name -> shell command template for invoking
-            that tool on this task. The placeholder '{spec}' in the command will be
-            replaced with the shell-quoted task spec at execution time (via shlex.quote).
-            Do NOT wrap {spec} in quotes in the template — quoting is automatic.
-            If a tool is not listed here, it cannot be auto-executed for this task
-            (manual recording only).
+        methodology_commands: Mapping of methodology_name -> shell command template for
+            invoking that methodology on this task. The placeholder '{spec}' in the
+            command will be replaced with the shell-quoted task spec at execution time
+            (via shlex.quote). Do NOT wrap {spec} in quotes in the template — quoting
+            is automatic. If a methodology is not listed here, it cannot be
+            auto-executed for this task (manual recording only).
     """
 
     id: str
     description: str
     spec: str
     validation_checks: list[ValidationCheck]
-    tool_commands: dict[str, str] = field(default_factory=dict)
+    methodology_commands: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -79,15 +80,33 @@ class ValidationResult:
     exit_code: int
     stdout: str
     stderr: str
+    weight: float = 1.0
+
+
+@dataclass
+class JudgeScores:
+    """Scores from an LLM judge evaluating code quality."""
+
+    completeness: float
+    correctness: float
+    code_quality: float
+
+
+@dataclass
+class JudgeConfig:
+    """Configuration for the LLM-as-judge step."""
+
+    command_template: str
+    timeout_seconds: int = 120
 
 
 @dataclass
 class RunRecord:
-    """A single benchmark run: one tool executing one task."""
+    """A single benchmark run: one methodology executing one task."""
 
     suite_name: str
     task_id: str
-    tool_name: str
+    methodology_name: str
     token_usage: TokenUsage
     lines_changed: int
     validation_results: list[ValidationResult]
@@ -95,15 +114,22 @@ class RunRecord:
     run_id: Optional[str] = None
     timestamp: Optional[str] = None
     duration_seconds: Optional[float] = None
+    judge_scores: Optional[JudgeScores] = None
 
     @property
     def completion_score(self) -> Optional[float]:
-        """Fraction of validation checks that passed, or None if no checks.
+        """Weighted fraction of validation checks that passed, or None if not measurable.
 
-        Returns None when no validation checks exist (performance not measured),
+        Returns None when no validation results exist (performance not measured)
+        or when all weights are zero (no meaningful scoring possible),
         rather than 0.0 which would falsely indicate complete failure.
+
+        Formula: sum(weight * passed) / sum(weight)
         """
         if not self.validation_results:
             return None
-        passed = sum(1 for v in self.validation_results if v.passed)
-        return passed / len(self.validation_results)
+        total_weight = sum(v.weight for v in self.validation_results)
+        if total_weight == 0:
+            return None
+        weighted_passed = sum(v.weight for v in self.validation_results if v.passed)
+        return weighted_passed / total_weight

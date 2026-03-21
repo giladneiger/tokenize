@@ -9,6 +9,7 @@ from tokenize_cli.models import (
     SuiteDefinition,
     RunRecord,
     ValidationResult,
+    JudgeScores,
 )
 
 
@@ -48,6 +49,18 @@ class TestValidationCheck:
         check = ValidationCheck(name="build", command="make build")
         assert check.timeout_seconds == 300
 
+    def test_weight_default(self):
+        check = ValidationCheck(name="test", command="echo ok")
+        assert check.weight == 1.0
+
+    def test_weight_custom(self):
+        check = ValidationCheck(name="test", command="echo ok", weight=3.0)
+        assert check.weight == 3.0
+
+    def test_weight_zero(self):
+        check = ValidationCheck(name="test", command="echo ok", weight=0.0)
+        assert check.weight == 0.0
+
 
 class TestTaskDefinition:
     def test_creation(self):
@@ -71,24 +84,24 @@ class TestTaskDefinition:
         )
         assert task.validation_checks == []
 
-    def test_tool_command(self):
+    def test_methodology_command(self):
         task = TaskDefinition(
             id="task-1",
             description="A task",
             spec="Do something",
             validation_checks=[],
-            tool_commands={"claude-code": "claude -p {spec} --output-format text"},
+            methodology_commands={"claude-code": "claude -p {spec} --output-format text"},
         )
-        assert task.tool_commands["claude-code"] == "claude -p {spec} --output-format text"
+        assert task.methodology_commands["claude-code"] == "claude -p {spec} --output-format text"
 
-    def test_tool_commands_default_empty(self):
+    def test_methodology_commands_default_empty(self):
         task = TaskDefinition(
             id="task-1",
             description="A task",
             spec="Do something",
             validation_checks=[],
         )
-        assert task.tool_commands == {}
+        assert task.methodology_commands == {}
 
 
 class TestSuiteDefinition:
@@ -141,7 +154,7 @@ class TestRunRecord:
         record = RunRecord(
             suite_name="my-suite",
             task_id="task-1",
-            tool_name="claude-code",
+            methodology_name="claude-code",
             token_usage=TokenUsage(input_tokens=5000, output_tokens=3000),
             lines_changed=42,
             validation_results=[
@@ -159,7 +172,7 @@ class TestRunRecord:
         record = RunRecord(
             suite_name="my-suite",
             task_id="task-1",
-            tool_name="claude-code",
+            methodology_name="claude-code",
             token_usage=TokenUsage(input_tokens=100, output_tokens=100),
             lines_changed=10,
             validation_results=[
@@ -175,7 +188,7 @@ class TestRunRecord:
         record = RunRecord(
             suite_name="my-suite",
             task_id="task-1",
-            tool_name="claude-code",
+            methodology_name="claude-code",
             token_usage=TokenUsage(input_tokens=100, output_tokens=100),
             lines_changed=10,
             validation_results=[],
@@ -187,7 +200,7 @@ class TestRunRecord:
         record = RunRecord(
             suite_name="my-suite",
             task_id="task-1",
-            tool_name="claude-code",
+            methodology_name="claude-code",
             token_usage=TokenUsage(input_tokens=100, output_tokens=100),
             lines_changed=10,
             validation_results=[],
@@ -200,10 +213,74 @@ class TestRunRecord:
         record = RunRecord(
             suite_name="my-suite",
             task_id="task-1",
-            tool_name="claude-code",
+            methodology_name="claude-code",
             token_usage=TokenUsage(input_tokens=100, output_tokens=100),
             lines_changed=10,
             validation_results=[],
             phases={},
         )
         assert record.duration_seconds is None
+
+    def test_completion_score_weighted(self):
+        """Weighted checks: heavy check passes, light check fails."""
+        record = RunRecord(
+            suite_name="my-suite",
+            task_id="task-1",
+            methodology_name="claude-code",
+            token_usage=TokenUsage(input_tokens=100, output_tokens=100),
+            lines_changed=10,
+            validation_results=[
+                ValidationResult(check_name="tests", passed=True, exit_code=0,
+                                stdout="", stderr="", weight=3.0),
+                ValidationResult(check_name="lint", passed=False, exit_code=1,
+                                stdout="", stderr="", weight=1.0),
+            ],
+            phases={},
+        )
+        # 3.0 / (3.0 + 1.0) = 0.75
+        assert record.completion_score == pytest.approx(0.75)
+
+    def test_completion_score_all_zero_weights(self):
+        """All-zero weights -> None (unmeasurable)."""
+        record = RunRecord(
+            suite_name="my-suite",
+            task_id="task-1",
+            methodology_name="claude-code",
+            token_usage=TokenUsage(input_tokens=100, output_tokens=100),
+            lines_changed=10,
+            validation_results=[
+                ValidationResult(check_name="a", passed=True, exit_code=0,
+                                stdout="", stderr="", weight=0.0),
+                ValidationResult(check_name="b", passed=False, exit_code=1,
+                                stdout="", stderr="", weight=0.0),
+            ],
+            phases={},
+        )
+        assert record.completion_score is None
+
+    def test_judge_scores(self):
+        record = RunRecord(
+            suite_name="my-suite",
+            task_id="task-1",
+            methodology_name="claude-code",
+            token_usage=TokenUsage(input_tokens=100, output_tokens=100),
+            lines_changed=10,
+            validation_results=[],
+            phases={},
+            judge_scores=JudgeScores(completeness=8.0, correctness=9.0, code_quality=7.5),
+        )
+        assert record.judge_scores.completeness == 8.0
+        assert record.judge_scores.correctness == 9.0
+        assert record.judge_scores.code_quality == 7.5
+
+    def test_judge_scores_default_none(self):
+        record = RunRecord(
+            suite_name="my-suite",
+            task_id="task-1",
+            methodology_name="claude-code",
+            token_usage=TokenUsage(input_tokens=100, output_tokens=100),
+            lines_changed=10,
+            validation_results=[],
+            phases={},
+        )
+        assert record.judge_scores is None

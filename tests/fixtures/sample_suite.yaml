@@ -12,9 +12,10 @@ tasks:
       - name: unit-tests
         command: pytest tests/test_health.py -v
         timeout_seconds: 60
+        weight: 3.0
       - name: build
         command: python -m py_compile app.py
-    tool_commands:
+    methodology_commands:
       claude-code: "claude -p {spec} --output-format text"
       aider: "aider --message {spec}"
 
@@ -26,5 +27,5 @@ tasks:
     validation_checks:
       - name: unit-tests
         command: pytest tests/test_models.py -v
-    tool_commands:
+    methodology_commands:
       claude-code: "claude -p {spec} --output-format text"

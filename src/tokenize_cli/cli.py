@@ -12,7 +12,7 @@ import click
 from tokenize_cli import __version__
 from tokenize_cli.db import Database
 from tokenize_cli.metrics import compute_scorecard
-from tokenize_cli.models import TokenUsage, RunRecord, ValidationResult
+from tokenize_cli.models import TokenUsage, RunRecord, ValidationResult, JudgeScores
 from tokenize_cli.parsers import ParserRegistry
 from tokenize_cli.report import (
     format_json_report,
@@ -20,10 +20,12 @@ from tokenize_cli.report import (
     format_comparison_report,
 )
 from tokenize_cli.runner import (
-    execute_tool,
+    execute_methodology,
     run_validation_checks,
     count_lines_changed,
     record_run,
+    run_judge,
+    get_git_diff,
 )
 from tokenize_cli.suite import load_suite, validate_suite, SuiteLoadError
 
@@ -34,7 +36,7 @@ DEFAULT_DB_PATH = Path.home() / ".tokenize" / "tokenize.db"
 @click.group()
 @click.version_option(version=__version__)
 def main() -> None:
-    """Tokenize — benchmark and compare token efficiency across AI coding tools."""
+    """Tokenize — benchmark and compare token efficiency across AI coding methodologies."""
     pass
 
 
@@ -90,10 +92,10 @@ def suite_show(path: str, fmt: str) -> None:
                     "id": t.id,
                     "description": t.description,
                     "validation_checks": [
-                        {"name": c.name, "command": c.command}
+                        {"name": c.name, "command": c.command, "weight": c.weight}
                         for c in t.validation_checks
                     ],
-                    "tool_commands": t.tool_commands,
+                    "methodology_commands": t.methodology_commands,
                 }
                 for t in suite_def.tasks
             ],
@@ -107,10 +109,11 @@ def suite_show(path: str, fmt: str) -> None:
         for task in suite_def.tasks:
             click.echo(f"  - {task.id}: {task.description}")
             for check in task.validation_checks:
-                click.echo(f"    Check: {check.name} -> {check.command}")
-            if task.tool_commands:
-                for tool, cmd in task.tool_commands.items():
-                    click.echo(f"    Tool [{tool}]: {cmd}")
+                weight_str = f" (weight: {check.weight})" if check.weight != 1.0 else ""
+                click.echo(f"    Check: {check.name} -> {check.command}{weight_str}")
+            if task.methodology_commands:
+                for methodology, cmd in task.methodology_commands.items():
+                    click.echo(f"    Methodology [{methodology}]: {cmd}")
 
 
 # ──────────────────────────────────────────────
@@ -129,36 +132,41 @@ def run() -> None:
 @click.option("--suite-file", required=True, type=click.Path(exists=True),
               help="Path to the suite YAML file")
 @click.option("--task", "task_id", required=True, help="Task ID to execute")
-@click.option("--tool", "tool_name", required=True,
-              help="Tool name (must match a key in the task's tool_commands)")
+@click.option("--methodology", "methodology_name", required=True,
+              help="Methodology name (must match a key in the task's methodology_commands)")
 @click.option("--repo", "repo_path", required=True, type=click.Path(exists=True),
               help="Path to the target git repository")
 @click.option("--parser", "parser_name", default=None,
-              help="Parser to use for token extraction (defaults to tool name)")
+              help="Parser to use for token extraction (defaults to methodology name)")
 @click.option("--timeout", "timeout_seconds", type=int, default=600,
-              help="Timeout for tool execution in seconds")
+              help="Timeout for methodology execution in seconds")
 @click.option("--phase", multiple=True,
               help="Phase token data: 'name:input:output' (repeatable)")
+@click.option("--judge-command", default=None,
+              help="Shell command template for LLM judge (use {prompt} placeholder). "
+                   "If omitted, judge step is skipped.")
 def run_execute(
     db_path: str,
     suite_file: str,
     task_id: str,
-    tool_name: str,
+    methodology_name: str,
     repo_path: str,
     parser_name: Optional[str],
     timeout_seconds: int,
     phase: tuple[str, ...],
+    judge_command: Optional[str],
 ) -> None:
-    """Execute a benchmark task: invoke tool, parse tokens, validate, record.
+    """Execute a benchmark task: invoke methodology, parse tokens, validate, record.
 
     This is the primary automated benchmarking path. It:
     1. Loads the suite and finds the specified task
     2. Records the git baseline (current HEAD)
-    3. Invokes the AI tool via the task's tool_commands entry
-    4. Parses token usage from the tool's output
+    3. Invokes the AI methodology via the task's methodology_commands entry
+    4. Parses token usage from the methodology's output
     5. Runs all validation checks defined in the task
     6. Counts lines changed since baseline
-    7. Records the complete run to the database
+    7. Optionally runs LLM judge
+    8. Records the complete run to the database
     """
     # Load suite and find task
     try:
@@ -192,12 +200,12 @@ def run_execute(
         )
     baseline_sha = baseline_result.stdout.strip()
 
-    # Execute the tool
-    click.echo(f"Executing {tool_name} on task '{task_id}'...")
+    # Execute the methodology
+    click.echo(f"Executing {methodology_name} on task '{task_id}'...")
     try:
-        exec_result = execute_tool(
+        exec_result = execute_methodology(
             task=task,
-            tool_name=tool_name,
+            methodology_name=methodology_name,
             cwd=repo,
             timeout_seconds=timeout_seconds,
         )
@@ -207,7 +215,7 @@ def run_execute(
         raise click.ClickException(str(e))
 
     # Parse token usage
-    effective_parser = parser_name or tool_name
+    effective_parser = parser_name or methodology_name
     try:
         parser = ParserRegistry.get(effective_parser)
     except KeyError as e:
@@ -241,16 +249,28 @@ def run_execute(
                 f"Input and output must be integers."
             )
 
+    # Run judge (if configured)
+    judge_scores = None
+    if judge_command:
+        from tokenize_cli.models import JudgeConfig
+        judge_config = JudgeConfig(command_template=judge_command)
+        diff = get_git_diff(repo, baseline_sha)
+        judge_result = run_judge(judge_config, task.spec, diff)
+        judge_scores = judge_result.scores
+        for warning in judge_result.warnings:
+            click.echo(f"  WARNING: {warning}", err=True)
+
     # Assemble and save
     record = record_run(
         suite_name=suite_def.name,
         task_id=task_id,
-        tool_name=tool_name,
+        methodology_name=methodology_name,
         token_usage=token_usage,
         lines_changed=lines_changed,
         validation_results=validation_results,
         phases=phases,
         duration_seconds=exec_result.duration_seconds,
+        judge_scores=judge_scores,
     )
 
     _ensure_parent(Path(db_path))
@@ -274,33 +294,38 @@ def run_execute(
 @click.option("--db", "db_path", type=click.Path(), default=str(DEFAULT_DB_PATH))
 @click.option("--suite-file", required=True, type=click.Path(exists=True),
               help="Path to the suite YAML file")
-@click.option("--tool", "tool_name", required=True,
-              help="Tool name (must match a key in each task's tool_commands)")
+@click.option("--methodology", "methodology_name", required=True,
+              help="Methodology name (must match a key in each task's methodology_commands)")
 @click.option("--repo", "repo_path", required=True, type=click.Path(exists=True),
               help="Path to the target git repository")
 @click.option("--parser", "parser_name", default=None,
-              help="Parser to use for token extraction (defaults to tool name)")
+              help="Parser to use for token extraction (defaults to methodology name)")
 @click.option("--timeout", "timeout_seconds", type=int, default=600,
-              help="Timeout for each tool execution in seconds")
+              help="Timeout for each methodology execution in seconds")
+@click.option("--judge-command", default=None,
+              help="Shell command template for LLM judge (use {prompt} placeholder). "
+                   "If omitted, judge step is skipped.")
 def run_execute_suite(
     db_path: str,
     suite_file: str,
-    tool_name: str,
+    methodology_name: str,
     repo_path: str,
     parser_name: str | None,
     timeout_seconds: int,
+    judge_command: Optional[str],
 ) -> None:
-    """Execute all tasks in a suite for a given tool.
+    """Execute all tasks in a suite for a given methodology.
 
     This is the primary automation entry point. It iterates every task in the
-    suite, skips tasks that have no tool_commands entry for the given tool,
-    and for each eligible task:
+    suite, skips tasks that have no methodology_commands entry for the given
+    methodology, and for each eligible task:
     1. Records the git baseline (current HEAD)
-    2. Invokes the AI tool
-    3. Parses token usage from the tool's output
+    2. Invokes the AI methodology
+    3. Parses token usage from the methodology's output
     4. Runs validation checks
     5. Counts lines changed since baseline
-    6. Records the run to the database
+    6. Optionally runs LLM judge
+    7. Records the run to the database
 
     A summary is printed at the end with per-task results.
     """
@@ -310,7 +335,7 @@ def run_execute_suite(
         raise click.ClickException(str(e))
 
     repo = Path(repo_path)
-    effective_parser = parser_name or tool_name
+    effective_parser = parser_name or methodology_name
 
     try:
         parser = ParserRegistry.get(effective_parser)
@@ -322,11 +347,11 @@ def run_execute_suite(
 
     with Database(Path(db_path)) as db:
         for task in suite_def.tasks:
-            if tool_name not in task.tool_commands:
-                click.echo(f"Skipping task '{task.id}' — no command for tool '{tool_name}'")
+            if methodology_name not in task.methodology_commands:
+                click.echo(f"Skipping task '{task.id}' — no command for methodology '{methodology_name}'")
                 continue
 
-            click.echo(f"\n--- Executing task '{task.id}' with {tool_name} ---")
+            click.echo(f"\n--- Executing task '{task.id}' with {methodology_name} ---")
 
             # Record git baseline
             baseline_result = subprocess.run(
@@ -340,11 +365,11 @@ def run_execute_suite(
                 continue
             baseline_sha = baseline_result.stdout.strip()
 
-            # Execute the tool
+            # Execute the methodology
             try:
-                exec_result = execute_tool(
+                exec_result = execute_methodology(
                     task=task,
-                    tool_name=tool_name,
+                    methodology_name=methodology_name,
                     cwd=repo,
                     timeout_seconds=timeout_seconds,
                 )
@@ -365,27 +390,47 @@ def run_execute_suite(
             # Count lines changed
             lines_changed = count_lines_changed(repo, baseline_sha)
 
+            # Run judge (if configured)
+            judge_scores = None
+            if judge_command:
+                from tokenize_cli.models import JudgeConfig
+                judge_config = JudgeConfig(command_template=judge_command)
+                diff = get_git_diff(repo, baseline_sha)
+                judge_result = run_judge(judge_config, task.spec, diff)
+                judge_scores = judge_result.scores
+                for warning in judge_result.warnings:
+                    click.echo(f"  WARNING: {warning}", err=True)
+
             # Assemble and save
             record = record_run(
                 suite_name=suite_def.name,
                 task_id=task.id,
-                tool_name=tool_name,
+                methodology_name=methodology_name,
                 token_usage=token_usage,
                 lines_changed=lines_changed,
                 validation_results=validation_results,
                 phases={},
                 duration_seconds=exec_result.duration_seconds,
+                judge_scores=judge_scores,
             )
             run_id = db.save_run(record)
 
             passed = sum(1 for v in validation_results if v.passed)
             total_checks = len(validation_results)
+            judge_str = ""
+            if judge_scores:
+                judge_str = (
+                    f"  judge={judge_scores.completeness:.0f}/"
+                    f"{judge_scores.correctness:.0f}/"
+                    f"{judge_scores.code_quality:.0f}"
+                )
             click.echo(
                 f"  Recorded (ID: {run_id[:8]}): "
                 f"tokens={token_usage.total_tokens:,}  "
                 f"LOC={lines_changed}  "
                 f"time={exec_result.duration_seconds:.1f}s  "
                 f"checks={passed}/{total_checks}"
+                + judge_str
             )
             results_summary.append({
                 "task_id": task.id,
@@ -410,9 +455,9 @@ def run_execute_suite(
 @click.option("--db", "db_path", type=click.Path(), default=str(DEFAULT_DB_PATH))
 @click.option("--suite", "suite_name", required=True, help="Suite name")
 @click.option("--task", "task_id", required=True, help="Task ID")
-@click.option("--tool", "tool_name", required=True, help="Tool name (e.g. claude-code)")
+@click.option("--methodology", "methodology_name", required=True, help="Methodology name (e.g. claude-code)")
 @click.option("--log-file", type=click.Path(exists=True), default=None,
-              help="Path to tool output log (parsed for token usage)")
+              help="Path to methodology output log (parsed for token usage)")
 @click.option("--input-tokens", type=int, default=None, help="Manual input token count")
 @click.option("--output-tokens", type=int, default=None, help="Manual output token count")
 @click.option("--lines-changed", type=int, required=True, help="Lines changed")
@@ -422,11 +467,17 @@ def run_execute_suite(
               help="Phase token data: 'name:input:output' (repeatable)")
 @click.option("--validation-result", "validation_results_raw", multiple=True,
               help="Validation result: 'check_name:pass' or 'check_name:fail' (repeatable)")
+@click.option("--judge-completeness", type=float, default=None,
+              help="Manual judge completeness score (0-10)")
+@click.option("--judge-correctness", type=float, default=None,
+              help="Manual judge correctness score (0-10)")
+@click.option("--judge-code-quality", type=float, default=None,
+              help="Manual judge code quality score (0-10)")
 def run_record(
     db_path: str,
     suite_name: str,
     task_id: str,
-    tool_name: str,
+    methodology_name: str,
     log_file: Optional[str],
     input_tokens: Optional[int],
     output_tokens: Optional[int],
@@ -434,11 +485,14 @@ def run_record(
     duration_seconds: Optional[float],
     phase: tuple[str, ...],
     validation_results_raw: tuple[str, ...],
+    judge_completeness: Optional[float],
+    judge_correctness: Optional[float],
+    judge_code_quality: Optional[float],
 ) -> None:
     """Record a benchmark run manually with token usage data.
 
     Token usage can be provided either via a --log-file (parsed by the
-    tool-specific parser) or via --input-tokens and --output-tokens directly.
+    methodology-specific parser) or via --input-tokens and --output-tokens directly.
 
     Validation results can be supplied via --validation-result flags to
     populate the completion score (otherwise it defaults to None).
@@ -446,10 +500,10 @@ def run_record(
     # Resolve token usage
     if log_file:
         try:
-            parser = ParserRegistry.get(tool_name)
+            parser = ParserRegistry.get(methodology_name)
         except KeyError:
             raise click.ClickException(
-                f"No parser registered for tool '{tool_name}'. "
+                f"No parser registered for methodology '{methodology_name}'. "
                 f"Use --input-tokens/--output-tokens instead, or register a parser."
             )
         log_text = Path(log_file).read_text()
@@ -498,15 +552,30 @@ def run_record(
             )
         )
 
+    # Parse judge scores
+    judge_scores = None
+    if any(s is not None for s in [judge_completeness, judge_correctness, judge_code_quality]):
+        if not all(s is not None for s in [judge_completeness, judge_correctness, judge_code_quality]):
+            raise click.ClickException(
+                "All three judge scores must be provided together: "
+                "--judge-completeness, --judge-correctness, --judge-code-quality"
+            )
+        judge_scores = JudgeScores(
+            completeness=judge_completeness,
+            correctness=judge_correctness,
+            code_quality=judge_code_quality,
+        )
+
     record = RunRecord(
         suite_name=suite_name,
         task_id=task_id,
-        tool_name=tool_name,
+        methodology_name=methodology_name,
         token_usage=token_usage,
         lines_changed=lines_changed,
         validation_results=validation_results,
         phases=phases,
         duration_seconds=duration_seconds,
+        judge_scores=judge_scores,
     )
 
     _ensure_parent(Path(db_path))
@@ -518,15 +587,15 @@ def run_record(
 @run.command("list")
 @click.option("--db", "db_path", type=click.Path(), default=str(DEFAULT_DB_PATH))
 @click.option("--suite", "suite_name", default=None)
-@click.option("--tool", "tool_name", default=None)
+@click.option("--methodology", "methodology_name", default=None)
 @click.option("--format", "fmt", type=click.Choice(["text", "json"]), default="text")
-def run_list(db_path: str, suite_name: Optional[str], tool_name: Optional[str], fmt: str) -> None:
+def run_list(db_path: str, suite_name: Optional[str], methodology_name: Optional[str], fmt: str) -> None:
     """List recorded benchmark runs."""
     if not Path(db_path).exists():
         click.echo("No runs recorded yet.")
         return
     with Database(Path(db_path)) as db:
-        runs = db.list_runs(suite_name=suite_name, tool_name=tool_name)
+        runs = db.list_runs(suite_name=suite_name, methodology_name=methodology_name)
 
     if fmt == "json":
         data = [
@@ -534,7 +603,7 @@ def run_list(db_path: str, suite_name: Optional[str], tool_name: Optional[str], 
                 "run_id": r.run_id,
                 "suite_name": r.suite_name,
                 "task_id": r.task_id,
-                "tool_name": r.tool_name,
+                "methodology_name": r.methodology_name,
                 "total_tokens": r.token_usage.total_tokens,
                 "lines_changed": r.lines_changed,
                 "completion_score": r.completion_score,
@@ -553,7 +622,7 @@ def run_list(db_path: str, suite_name: Optional[str], tool_name: Optional[str], 
             duration_str = f"{r.duration_seconds:.1f}s" if r.duration_seconds is not None else ""
             click.echo(
                 f"  {r.run_id[:8]}  {r.suite_name}/{r.task_id}  "
-                f"tool={r.tool_name}  tokens={r.token_usage.total_tokens:,}  "
+                f"methodology={r.methodology_name}  tokens={r.token_usage.total_tokens:,}  "
                 f"LOC={r.lines_changed}  score={score_str}"
                 + (f"  time={duration_str}" if duration_str else "")
             )
@@ -572,7 +641,7 @@ def report() -> None:
 
 @report.command("scorecard")
 @click.option("--db", "db_path", type=click.Path(), default=str(DEFAULT_DB_PATH))
-@click.option("--tool", "tool_name", required=True)
+@click.option("--methodology", "methodology_name", required=True)
 @click.option("--suite", "suite_name", default=None)
 @click.option("--input-price", type=float, required=True,
               help="Input token price per million tokens (USD)")
@@ -581,61 +650,61 @@ def report() -> None:
 @click.option("--format", "fmt", type=click.Choice(["table", "json"]), default="table")
 def report_scorecard(
     db_path: str,
-    tool_name: str,
+    methodology_name: str,
     suite_name: Optional[str],
     input_price: float,
     output_price: float,
     fmt: str,
 ) -> None:
-    """Generate a scorecard for a specific tool."""
+    """Generate a scorecard for a specific methodology."""
     if not Path(db_path).exists():
         click.echo("No runs recorded yet.")
         return
     with Database(Path(db_path)) as db:
-        runs = db.list_runs(suite_name=suite_name, tool_name=tool_name)
+        runs = db.list_runs(suite_name=suite_name, methodology_name=methodology_name)
 
     if not runs:
-        raise click.ClickException(f"No runs found for tool '{tool_name}'")
+        raise click.ClickException(f"No runs found for methodology '{methodology_name}'")
 
     scorecard = compute_scorecard(runs, input_price, output_price)
 
     if fmt == "json":
-        click.echo(format_json_report(tool_name, scorecard))
+        click.echo(format_json_report(methodology_name, scorecard))
     else:
-        click.echo(format_table_report(tool_name, scorecard))
+        click.echo(format_table_report(methodology_name, scorecard))
 
 
 @report.command("compare")
 @click.option("--db", "db_path", type=click.Path(), default=str(DEFAULT_DB_PATH))
-@click.option("--tools", required=True,
-              help="Comma-separated list of tool names to compare")
+@click.option("--methodologies", required=True,
+              help="Comma-separated list of methodology names to compare")
 @click.option("--suite", "suite_name", default=None)
 @click.option("--input-price", type=float, required=True)
 @click.option("--output-price", type=float, required=True)
 @click.option("--format", "fmt", type=click.Choice(["table", "json"]), default="table")
 def report_compare(
     db_path: str,
-    tools: str,
+    methodologies: str,
     suite_name: Optional[str],
     input_price: float,
     output_price: float,
     fmt: str,
 ) -> None:
-    """Compare scorecards across multiple tools."""
+    """Compare scorecards across multiple methodologies."""
     if not Path(db_path).exists():
         click.echo("No runs recorded yet.")
         return
-    tool_names = [t.strip() for t in tools.split(",")]
+    methodology_names = [m.strip() for m in methodologies.split(",")]
 
     scorecards = {}
     with Database(Path(db_path)) as db:
-        for tool_name in tool_names:
-            runs = db.list_runs(suite_name=suite_name, tool_name=tool_name)
+        for methodology_name in methodology_names:
+            runs = db.list_runs(suite_name=suite_name, methodology_name=methodology_name)
             if runs:
-                scorecards[tool_name] = compute_scorecard(runs, input_price, output_price)
+                scorecards[methodology_name] = compute_scorecard(runs, input_price, output_price)
 
     if not scorecards:
-        raise click.ClickException("No runs found for any of the specified tools")
+        raise click.ClickException("No runs found for any of the specified methodologies")
 
     if fmt == "json":
         click.echo(format_comparison_report(scorecards, output_format="json"))

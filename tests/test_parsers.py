@@ -60,8 +60,8 @@ class TestClaudeCodeParser:
         with pytest.raises(ValueError):
             parser.parse("")
 
-    def test_tool_name(self):
-        assert ClaudeCodeParser.tool_name == "claude-code"
+    def test_methodology_name(self):
+        assert ClaudeCodeParser.methodology_name == "claude-code"
 
     def test_parse_ignores_non_total_token_lines(self):
         """Ensure only 'Total' lines are matched, not partial matches."""
@@ -91,7 +91,7 @@ class TestParserRegistry:
 
     def test_register_custom_parser(self):
         class MyParser(TokenParser):
-            tool_name = "my-custom-tool"
+            methodology_name = "my-custom-tool"
 
             def parse(self, log_text: str) -> TokenUsage:
                 return TokenUsage(input_tokens=0, output_tokens=0)

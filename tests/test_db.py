@@ -8,7 +8,7 @@ import json
 import pytest
 from pathlib import Path
 from tokenize_cli.db import Database
-from tokenize_cli.models import TokenUsage, RunRecord, ValidationResult
+from tokenize_cli.models import TokenUsage, RunRecord, ValidationResult, JudgeScores
 
 
 class TestDatabaseInit:
@@ -44,7 +44,7 @@ class TestSaveAndLoadRun:
         defaults = dict(
             suite_name="test-suite",
             task_id="task-1",
-            tool_name="claude-code",
+            methodology_name="claude-code",
             token_usage=TokenUsage(input_tokens=10000, output_tokens=5000),
             lines_changed=50,
             validation_results=[
@@ -66,7 +66,7 @@ class TestSaveAndLoadRun:
         assert loaded is not None
         assert loaded.suite_name == "test-suite"
         assert loaded.task_id == "task-1"
-        assert loaded.tool_name == "claude-code"
+        assert loaded.methodology_name == "claude-code"
         assert loaded.token_usage.input_tokens == 10000
         assert loaded.token_usage.output_tokens == 5000
         assert loaded.lines_changed == 50
@@ -103,13 +103,41 @@ class TestSaveAndLoadRun:
         loaded = db.get_run("nonexistent-id")
         assert loaded is None
 
+    def test_save_and_load_judge_scores(self, db: Database):
+        record = self._make_record(
+            judge_scores=JudgeScores(completeness=8.0, correctness=9.0, code_quality=7.5)
+        )
+        run_id = db.save_run(record)
+        loaded = db.get_run(run_id)
+        assert loaded.judge_scores is not None
+        assert loaded.judge_scores.completeness == 8.0
+        assert loaded.judge_scores.correctness == 9.0
+        assert loaded.judge_scores.code_quality == 7.5
+
+    def test_save_and_load_no_judge_scores(self, db: Database):
+        record = self._make_record()
+        run_id = db.save_run(record)
+        loaded = db.get_run(run_id)
+        assert loaded.judge_scores is None
+
+    def test_save_and_load_validation_weight(self, db: Database):
+        record = self._make_record(
+            validation_results=[
+                ValidationResult(check_name="heavy", passed=True, exit_code=0,
+                                stdout="", stderr="", weight=3.0),
+            ]
+        )
+        run_id = db.save_run(record)
+        loaded = db.get_run(run_id)
+        assert loaded.validation_results[0].weight == 3.0
+
 
 class TestQueryRuns:
     def _make_record(self, **overrides) -> RunRecord:
         defaults = dict(
             suite_name="test-suite",
             task_id="task-1",
-            tool_name="claude-code",
+            methodology_name="claude-code",
             token_usage=TokenUsage(input_tokens=10000, output_tokens=5000),
             lines_changed=50,
             validation_results=[
@@ -131,20 +159,20 @@ class TestQueryRuns:
         runs_b = db.list_runs(suite_name="suite-b")
         assert len(runs_b) == 1
 
-    def test_list_runs_by_tool(self, db: Database):
-        db.save_run(self._make_record(tool_name="claude-code"))
-        db.save_run(self._make_record(tool_name="aider"))
-        db.save_run(self._make_record(tool_name="claude-code"))
+    def test_list_runs_by_methodology(self, db: Database):
+        db.save_run(self._make_record(methodology_name="claude-code"))
+        db.save_run(self._make_record(methodology_name="aider"))
+        db.save_run(self._make_record(methodology_name="claude-code"))
 
-        runs = db.list_runs(tool_name="claude-code")
+        runs = db.list_runs(methodology_name="claude-code")
         assert len(runs) == 2
 
-    def test_list_runs_by_suite_and_tool(self, db: Database):
-        db.save_run(self._make_record(suite_name="s1", tool_name="claude-code"))
-        db.save_run(self._make_record(suite_name="s1", tool_name="aider"))
-        db.save_run(self._make_record(suite_name="s2", tool_name="claude-code"))
+    def test_list_runs_by_suite_and_methodology(self, db: Database):
+        db.save_run(self._make_record(suite_name="s1", methodology_name="claude-code"))
+        db.save_run(self._make_record(suite_name="s1", methodology_name="aider"))
+        db.save_run(self._make_record(suite_name="s2", methodology_name="claude-code"))
 
-        runs = db.list_runs(suite_name="s1", tool_name="claude-code")
+        runs = db.list_runs(suite_name="s1", methodology_name="claude-code")
         assert len(runs) == 1
 
     def test_list_all_runs(self, db: Database):

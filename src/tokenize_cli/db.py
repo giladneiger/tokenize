@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from tokenize_cli.models import RunRecord, TokenUsage, ValidationResult
+from tokenize_cli.models import JudgeScores, RunRecord, TokenUsage, ValidationResult
 
 
 class Database:
@@ -28,19 +28,22 @@ class Database:
                 run_id TEXT PRIMARY KEY,
                 suite_name TEXT NOT NULL,
                 task_id TEXT NOT NULL,
-                tool_name TEXT NOT NULL,
+                methodology_name TEXT NOT NULL,
                 input_tokens INTEGER NOT NULL,
                 output_tokens INTEGER NOT NULL,
                 lines_changed INTEGER NOT NULL,
                 validation_results_json TEXT NOT NULL,
                 phases_json TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
-                duration_seconds REAL
+                duration_seconds REAL,
+                judge_completeness REAL,
+                judge_correctness REAL,
+                judge_code_quality REAL
             );
 
             CREATE INDEX IF NOT EXISTS idx_runs_suite ON runs(suite_name);
-            CREATE INDEX IF NOT EXISTS idx_runs_tool ON runs(tool_name);
-            CREATE INDEX IF NOT EXISTS idx_runs_suite_tool ON runs(suite_name, tool_name);
+            CREATE INDEX IF NOT EXISTS idx_runs_methodology ON runs(methodology_name);
+            CREATE INDEX IF NOT EXISTS idx_runs_suite_methodology ON runs(suite_name, methodology_name);
             """
         )
         self._conn.commit()
@@ -65,6 +68,7 @@ class Database:
                     "exit_code": v.exit_code,
                     "stdout": v.stdout,
                     "stderr": v.stderr,
+                    "weight": v.weight,
                 }
                 for v in record.validation_results
             ]
@@ -80,19 +84,24 @@ class Database:
             }
         )
 
+        judge_completeness = record.judge_scores.completeness if record.judge_scores else None
+        judge_correctness = record.judge_scores.correctness if record.judge_scores else None
+        judge_code_quality = record.judge_scores.code_quality if record.judge_scores else None
+
         self._conn.execute(
             """
-            INSERT INTO runs (run_id, suite_name, task_id, tool_name,
+            INSERT INTO runs (run_id, suite_name, task_id, methodology_name,
                               input_tokens, output_tokens, lines_changed,
                               validation_results_json, phases_json, timestamp,
-                              duration_seconds)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              duration_seconds,
+                              judge_completeness, judge_correctness, judge_code_quality)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
                 record.suite_name,
                 record.task_id,
-                record.tool_name,
+                record.methodology_name,
                 record.token_usage.input_tokens,
                 record.token_usage.output_tokens,
                 record.lines_changed,
@@ -100,6 +109,9 @@ class Database:
                 phases_json,
                 timestamp,
                 record.duration_seconds,
+                judge_completeness,
+                judge_correctness,
+                judge_code_quality,
             ),
         )
         self._conn.commit()
@@ -118,18 +130,18 @@ class Database:
     def list_runs(
         self,
         suite_name: Optional[str] = None,
-        tool_name: Optional[str] = None,
+        methodology_name: Optional[str] = None,
     ) -> list[RunRecord]:
-        """List runs, optionally filtered by suite and/or tool."""
+        """List runs, optionally filtered by suite and/or methodology."""
         conditions: list[str] = []
         params: list[str] = []
 
         if suite_name is not None:
             conditions.append("suite_name = ?")
             params.append(suite_name)
-        if tool_name is not None:
-            conditions.append("tool_name = ?")
-            params.append(tool_name)
+        if methodology_name is not None:
+            conditions.append("methodology_name = ?")
+            params.append(methodology_name)
 
         query = "SELECT * FROM runs"
         if conditions:
@@ -155,6 +167,7 @@ class Database:
                 exit_code=v["exit_code"],
                 stdout=v["stdout"],
                 stderr=v["stderr"],
+                weight=v.get("weight", 1.0),
             )
             for v in validation_data
         ]
@@ -168,11 +181,19 @@ class Database:
             for name, data in phases_data.items()
         }
 
+        judge_scores = None
+        if row["judge_completeness"] is not None:
+            judge_scores = JudgeScores(
+                completeness=row["judge_completeness"],
+                correctness=row["judge_correctness"],
+                code_quality=row["judge_code_quality"],
+            )
+
         return RunRecord(
             run_id=row["run_id"],
             suite_name=row["suite_name"],
             task_id=row["task_id"],
-            tool_name=row["tool_name"],
+            methodology_name=row["methodology_name"],
             token_usage=TokenUsage(
                 input_tokens=row["input_tokens"],
                 output_tokens=row["output_tokens"],
@@ -182,6 +203,7 @@ class Database:
             phases=phases,
             timestamp=row["timestamp"],
             duration_seconds=row["duration_seconds"],
+            judge_scores=judge_scores,
         )
 
     def close(self) -> None:

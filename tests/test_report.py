@@ -21,6 +21,9 @@ def _make_scorecard(**overrides) -> Scorecard:
         avg_planning_to_execution_ratio=0.4,
         full_pass_rate=0.6,
         avg_duration_seconds=45.0,
+        avg_judge_completeness=None,
+        avg_judge_correctness=None,
+        avg_judge_code_quality=None,
     )
     defaults.update(overrides)
     return Scorecard(**defaults)
@@ -31,7 +34,7 @@ class TestJsonReport:
         scorecard = _make_scorecard()
         output = format_json_report("claude-code", scorecard)
         parsed = json.loads(output)
-        assert parsed["tool_name"] == "claude-code"
+        assert parsed["methodology_name"] == "claude-code"
         assert parsed["scorecard"]["total_runs"] == 5
         assert parsed["scorecard"]["avg_total_tokens"] == 150_000.0
 
@@ -46,6 +49,7 @@ class TestJsonReport:
             "avg_efficiency_score", "avg_cost", "avg_fix_loop_overhead",
             "avg_planning_to_execution_ratio", "full_pass_rate",
             "avg_duration_seconds",
+            "avg_judge_completeness", "avg_judge_correctness", "avg_judge_code_quality",
         }
         assert set(sc.keys()) == expected_keys
 
@@ -54,13 +58,25 @@ class TestJsonReport:
             avg_fix_loop_overhead=None,
             avg_planning_to_execution_ratio=None,
         )
-        output = format_json_report("tool", scorecard)
+        output = format_json_report("methodology", scorecard)
         parsed = json.loads(output)
         assert parsed["scorecard"]["avg_fix_loop_overhead"] is None
 
+    def test_json_report_includes_judge_scores(self):
+        scorecard = _make_scorecard(
+            avg_judge_completeness=8.0,
+            avg_judge_correctness=9.0,
+            avg_judge_code_quality=7.5,
+        )
+        output = format_json_report("claude-code", scorecard)
+        parsed = json.loads(output)
+        assert parsed["scorecard"]["avg_judge_completeness"] == 8.0
+        assert parsed["scorecard"]["avg_judge_correctness"] == 9.0
+        assert parsed["scorecard"]["avg_judge_code_quality"] == 7.5
+
 
 class TestTableReport:
-    def test_contains_tool_name(self):
+    def test_contains_methodology_name(self):
         scorecard = _make_scorecard()
         output = format_table_report("claude-code", scorecard)
         assert "claude-code" in output
@@ -74,12 +90,27 @@ class TestTableReport:
 
     def test_handles_none_overhead(self):
         scorecard = _make_scorecard(avg_fix_loop_overhead=None)
-        output = format_table_report("tool", scorecard)
+        output = format_table_report("methodology", scorecard)
         assert "N/A" in output or "n/a" in output or "-" in output
+
+    def test_table_report_includes_judge_scores(self):
+        scorecard = _make_scorecard(
+            avg_judge_completeness=8.0,
+            avg_judge_correctness=9.0,
+            avg_judge_code_quality=7.5,
+        )
+        output = format_table_report("claude-code", scorecard)
+        assert "/10" in output
+
+    def test_judge_scores_na_when_none(self):
+        scorecard = _make_scorecard()
+        output = format_table_report("claude-code", scorecard)
+        # Judge rows should show N/A when scores are None
+        assert "N/A" in output
 
 
 class TestComparisonReport:
-    def test_compare_two_tools(self):
+    def test_compare_two_methodologies(self):
         sc_a = _make_scorecard(avg_total_tokens=100_000.0, avg_cost=0.80)
         sc_b = _make_scorecard(avg_total_tokens=200_000.0, avg_cost=1.60)
         output = format_comparison_report(
@@ -96,9 +127,9 @@ class TestComparisonReport:
         sc_a = _make_scorecard()
         sc_b = _make_scorecard()
         output = format_comparison_report(
-            {"tool-a": sc_a, "tool-b": sc_b},
+            {"method-a": sc_a, "method-b": sc_b},
             output_format="json",
         )
         parsed = json.loads(output)
-        assert "tool-a" in parsed
-        assert "tool-b" in parsed
+        assert "method-a" in parsed
+        assert "method-b" in parsed

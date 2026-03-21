@@ -115,6 +115,9 @@ class Scorecard:
     avg_planning_to_execution_ratio: Optional[float]
     full_pass_rate: Optional[float]
     avg_duration_seconds: Optional[float]
+    avg_judge_completeness: Optional[float] = None
+    avg_judge_correctness: Optional[float] = None
+    avg_judge_code_quality: Optional[float] = None
 
     def to_dict(self) -> dict:
         """Convert to a plain dict for JSON serialization."""
@@ -131,6 +134,9 @@ class Scorecard:
             "avg_planning_to_execution_ratio": self.avg_planning_to_execution_ratio,
             "full_pass_rate": self.full_pass_rate,
             "avg_duration_seconds": self.avg_duration_seconds,
+            "avg_judge_completeness": self.avg_judge_completeness,
+            "avg_judge_correctness": self.avg_judge_correctness,
+            "avg_judge_code_quality": self.avg_judge_code_quality,
         }
 
 
@@ -178,6 +184,9 @@ def compute_scorecard(
             avg_planning_to_execution_ratio=None,
             full_pass_rate=None,
             avg_duration_seconds=None,
+            avg_judge_completeness=None,
+            avg_judge_correctness=None,
+            avg_judge_code_quality=None,
         )
 
     total_tokens = [r.token_usage.total_tokens for r in records]
@@ -208,6 +217,17 @@ def compute_scorecard(
     # For tokens_per_loc, filter out inf values for averaging
     finite_tpl = [t for t in tokens_per_loc if t != float("inf")]
 
+    # Judge score averages
+    judge_completeness_vals = [
+        r.judge_scores.completeness for r in records if r.judge_scores is not None
+    ]
+    judge_correctness_vals = [
+        r.judge_scores.correctness for r in records if r.judge_scores is not None
+    ]
+    judge_quality_vals = [
+        r.judge_scores.code_quality for r in records if r.judge_scores is not None
+    ]
+
     return Scorecard(
         total_runs=len(records),
         avg_total_tokens=_safe_avg(total_tokens),
@@ -221,4 +241,7 @@ def compute_scorecard(
         avg_planning_to_execution_ratio=_safe_avg_optional(planning_ratios),
         full_pass_rate=full_pass_rate,
         avg_duration_seconds=_safe_avg_optional(durations),
+        avg_judge_completeness=_safe_avg(judge_completeness_vals) if judge_completeness_vals else None,
+        avg_judge_correctness=_safe_avg(judge_correctness_vals) if judge_correctness_vals else None,
+        avg_judge_code_quality=_safe_avg(judge_quality_vals) if judge_quality_vals else None,
     )

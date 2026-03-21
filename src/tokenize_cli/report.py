@@ -11,34 +11,34 @@ from rich.table import Table
 from tokenize_cli.metrics import Scorecard
 
 
-def format_json_report(tool_name: str, scorecard: Scorecard) -> str:
+def format_json_report(methodology_name: str, scorecard: Scorecard) -> str:
     """Format a scorecard as a JSON string.
 
     Args:
-        tool_name: The tool this scorecard is for.
+        methodology_name: The methodology this scorecard is for.
         scorecard: The computed scorecard.
 
     Returns:
         Pretty-printed JSON string.
     """
     return json.dumps(
-        {"tool_name": tool_name, "scorecard": scorecard.to_dict()},
+        {"methodology_name": methodology_name, "scorecard": scorecard.to_dict()},
         indent=2,
     )
 
 
-def format_table_report(tool_name: str, scorecard: Scorecard) -> str:
+def format_table_report(methodology_name: str, scorecard: Scorecard) -> str:
     """Format a scorecard as a human-readable rich table string.
 
     Args:
-        tool_name: The tool this scorecard is for.
+        methodology_name: The methodology this scorecard is for.
         scorecard: The computed scorecard.
 
     Returns:
         String with formatted table output.
     """
     console = Console(record=True, width=80)
-    table = Table(title=f"Scorecard: {tool_name}", show_lines=True)
+    table = Table(title=f"Scorecard: {methodology_name}", show_lines=True)
     table.add_column("Metric", style="bold")
     table.add_column("Value", justify="right")
 
@@ -72,6 +72,18 @@ def format_table_report(tool_name: str, scorecard: Scorecard) -> str:
         "Avg Duration",
         _fmt_optional_seconds(scorecard.avg_duration_seconds),
     )
+    table.add_row(
+        "Avg Judge: Completeness",
+        _fmt_optional_score(scorecard.avg_judge_completeness),
+    )
+    table.add_row(
+        "Avg Judge: Correctness",
+        _fmt_optional_score(scorecard.avg_judge_correctness),
+    )
+    table.add_row(
+        "Avg Judge: Code Quality",
+        _fmt_optional_score(scorecard.avg_judge_code_quality),
+    )
 
     console.print(table)
     return console.export_text()
@@ -91,14 +103,21 @@ def _fmt_optional_seconds(value: Optional[float]) -> str:
     return f"{value:.1f}s"
 
 
+def _fmt_optional_score(value: Optional[float]) -> str:
+    """Format an optional score (0-10) or N/A."""
+    if value is None:
+        return "N/A"
+    return f"{value:.1f}/10"
+
+
 def format_comparison_report(
     scorecards: dict[str, Scorecard],
     output_format: str = "table",
 ) -> str:
-    """Format a comparison of multiple tools' scorecards.
+    """Format a comparison of multiple methodologies' scorecards.
 
     Args:
-        scorecards: Mapping of tool_name -> Scorecard.
+        scorecards: Mapping of methodology_name -> Scorecard.
         output_format: Either "table" or "json".
 
     Returns:
@@ -120,7 +139,7 @@ def format_comparison_report(
         )
 
     console = Console(record=True, width=120)
-    table = Table(title="Tool Comparison", show_lines=True)
+    table = Table(title="Methodology Comparison", show_lines=True)
     table.add_column("Metric", style="bold")
     for name in scorecards:
         table.add_column(name, justify="right")
@@ -136,6 +155,9 @@ def format_comparison_report(
         ("Planning/Exec Ratio", lambda s: _fmt_optional_pct(s.avg_planning_to_execution_ratio)),
         ("Full Pass Rate", lambda s: _fmt_optional_pct(s.full_pass_rate)),
         ("Avg Duration", lambda s: _fmt_optional_seconds(s.avg_duration_seconds)),
+        ("Avg Judge: Completeness", lambda s: _fmt_optional_score(s.avg_judge_completeness)),
+        ("Avg Judge: Correctness", lambda s: _fmt_optional_score(s.avg_judge_correctness)),
+        ("Avg Judge: Code Quality", lambda s: _fmt_optional_score(s.avg_judge_code_quality)),
     ]
 
     for metric_name, formatter in metrics:

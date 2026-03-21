@@ -1,5 +1,5 @@
 # tests/test_runner.py
-"""Tests for benchmark runner (tool execution, validation, and line counting)."""
+"""Tests for benchmark runner (methodology execution, validation, and line counting)."""
 
 import subprocess
 import pytest
@@ -10,8 +10,12 @@ from tokenize_cli.runner import (
     run_validation_checks,
     count_lines_changed,
     record_run,
-    execute_tool,
+    execute_methodology,
     ExecutionResult,
+    build_judge_prompt,
+    run_judge,
+    get_git_diff,
+    JudgeResult,
 )
 from tokenize_cli.models import (
     TaskDefinition,
@@ -19,6 +23,8 @@ from tokenize_cli.models import (
     ValidationResult,
     TokenUsage,
     RunRecord,
+    JudgeConfig,
+    JudgeScores,
 )
 
 
@@ -139,19 +145,19 @@ class TestCountLinesChanged:
         assert lines == 0
 
 
-class TestExecuteTool:
+class TestExecuteMethodology:
     def test_execute_returns_output_and_duration(self, tmp_path: Path):
-        """Test that execute_tool returns an ExecutionResult with output and timing."""
+        """Test that execute_methodology returns an ExecutionResult with output and timing."""
         task = TaskDefinition(
             id="task-1",
             description="Test task",
             spec="Do something",
             validation_checks=[],
-            tool_commands={"echo-tool": "echo 'hello from tool'"},
+            methodology_commands={"echo-tool": "echo 'hello from tool'"},
         )
-        result = execute_tool(
+        result = execute_methodology(
             task=task,
-            tool_name="echo-tool",
+            methodology_name="echo-tool",
             cwd=tmp_path,
             timeout_seconds=10,
         )
@@ -166,11 +172,11 @@ class TestExecuteTool:
             description="Test task",
             spec="implement feature X",
             validation_checks=[],
-            tool_commands={"echo-tool": "echo {spec}"},
+            methodology_commands={"echo-tool": "echo {spec}"},
         )
-        result = execute_tool(
+        result = execute_methodology(
             task=task,
-            tool_name="echo-tool",
+            methodology_name="echo-tool",
             cwd=tmp_path,
             timeout_seconds=10,
         )
@@ -183,11 +189,11 @@ class TestExecuteTool:
             description="Test task",
             spec="it's a $(dangerous) `spec` with $VAR",
             validation_checks=[],
-            tool_commands={"echo-tool": "echo {spec}"},
+            methodology_commands={"echo-tool": "echo {spec}"},
         )
-        result = execute_tool(
+        result = execute_methodology(
             task=task,
-            tool_name="echo-tool",
+            methodology_name="echo-tool",
             cwd=tmp_path,
             timeout_seconds=10,
         )
@@ -195,36 +201,36 @@ class TestExecuteTool:
         assert "$(dangerous)" in result.output
         assert "$VAR" in result.output
 
-    def test_execute_raises_for_missing_tool_command(self, tmp_path: Path):
-        """Test error when task has no command for the requested tool."""
+    def test_execute_raises_for_missing_methodology_command(self, tmp_path: Path):
+        """Test error when task has no command for the requested methodology."""
         task = TaskDefinition(
             id="task-1",
             description="Test task",
             spec="Do something",
             validation_checks=[],
-            tool_commands={},
+            methodology_commands={},
         )
-        with pytest.raises(ValueError, match="No tool command"):
-            execute_tool(
+        with pytest.raises(ValueError, match="No methodology command"):
+            execute_methodology(
                 task=task,
-                tool_name="nonexistent-tool",
+                methodology_name="nonexistent-tool",
                 cwd=tmp_path,
                 timeout_seconds=10,
             )
 
     def test_execute_timeout(self, tmp_path: Path):
-        """Test that tool execution respects timeout."""
+        """Test that methodology execution respects timeout."""
         task = TaskDefinition(
             id="task-1",
             description="Test task",
             spec="Do something",
             validation_checks=[],
-            tool_commands={"slow-tool": "sleep 60"},
+            methodology_commands={"slow-tool": "sleep 60"},
         )
         with pytest.raises(TimeoutError):
-            execute_tool(
+            execute_methodology(
                 task=task,
-                tool_name="slow-tool",
+                methodology_name="slow-tool",
                 cwd=tmp_path,
                 timeout_seconds=1,
             )
@@ -236,11 +242,11 @@ class TestExecuteTool:
             description="Test task",
             spec="Do something",
             validation_checks=[],
-            tool_commands={"err-tool": "echo 'stderr msg' >&2 && echo 'stdout msg'"},
+            methodology_commands={"err-tool": "echo 'stderr msg' >&2 && echo 'stdout msg'"},
         )
-        result = execute_tool(
+        result = execute_methodology(
             task=task,
-            tool_name="err-tool",
+            methodology_name="err-tool",
             cwd=tmp_path,
             timeout_seconds=10,
         )
@@ -259,7 +265,7 @@ class TestRecordRun:
         record = record_run(
             suite_name="my-suite",
             task_id="task-1",
-            tool_name="claude-code",
+            methodology_name="claude-code",
             token_usage=token_usage,
             lines_changed=25,
             validation_results=validation_results,
@@ -268,7 +274,140 @@ class TestRecordRun:
         assert isinstance(record, RunRecord)
         assert record.suite_name == "my-suite"
         assert record.task_id == "task-1"
-        assert record.tool_name == "claude-code"
+        assert record.methodology_name == "claude-code"
         assert record.token_usage.total_tokens == 8000
         assert record.lines_changed == 25
         assert record.completion_score == 1.0
+
+
+class TestBuildJudgePrompt:
+    def test_contains_spec_and_diff(self):
+        prompt = build_judge_prompt("Add a login endpoint", "diff --git a/app.py...")
+        assert "Add a login endpoint" in prompt
+        assert "diff --git a/app.py..." in prompt
+        assert "completeness" in prompt
+        assert "correctness" in prompt
+        assert "code_quality" in prompt
+
+    def test_prompt_is_string(self):
+        prompt = build_judge_prompt("spec", "diff")
+        assert isinstance(prompt, str)
+
+
+class TestRunJudge:
+    def test_successful_judge(self):
+        config = JudgeConfig(
+            command_template="echo '{\"completeness\": 8, \"correctness\": 9, \"code_quality\": 7}'",
+            timeout_seconds=10,
+        )
+        # Note: the command ignores {prompt} and just echoes JSON
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is not None
+        assert result.warnings == []
+        assert result.scores.completeness == 8.0
+        assert result.scores.correctness == 9.0
+        assert result.scores.code_quality == 7.0
+
+    def test_judge_invalid_json(self):
+        config = JudgeConfig(
+            command_template="echo 'not json'",
+            timeout_seconds=10,
+        )
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is None
+        assert len(result.warnings) == 1
+        assert "invalid JSON" in result.warnings[0]
+
+    def test_judge_nonzero_exit(self):
+        config = JudgeConfig(
+            command_template="exit 1",
+            timeout_seconds=10,
+        )
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is None
+        assert len(result.warnings) == 1
+
+    def test_judge_timeout(self):
+        config = JudgeConfig(
+            command_template="sleep 60",
+            timeout_seconds=1,
+        )
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is None
+        assert len(result.warnings) == 1
+        assert "timed out" in result.warnings[0].lower()
+
+    def test_judge_missing_fields(self):
+        config = JudgeConfig(
+            command_template="echo '{\"completeness\": 8}'",
+            timeout_seconds=10,
+        )
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is None
+        assert len(result.warnings) == 1
+
+    def test_judge_score_out_of_range(self):
+        config = JudgeConfig(
+            command_template="echo '{\"completeness\": 15, \"correctness\": 9, \"code_quality\": 7}'",
+            timeout_seconds=10,
+        )
+        result = run_judge(config, "spec", "diff")
+        assert result.scores is None
+        assert len(result.warnings) == 1
+        assert "outside 0-10 range" in result.warnings[0]
+
+
+class TestGetGitDiff:
+    def test_returns_diff_text(self, tmp_path: Path):
+        """get_git_diff returns the diff between baseline and HEAD."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, capture_output=True)
+        (repo / "file.py").write_text("line1\n")
+        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True)
+        baseline = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True
+        ).stdout.strip()
+        (repo / "file.py").write_text("line1\nline2\n")
+        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add line"], cwd=repo, capture_output=True)
+        diff = get_git_diff(repo, baseline)
+        assert "+line2" in diff
+
+    def test_returns_empty_for_no_changes(self, tmp_path: Path):
+        """get_git_diff returns empty string when HEAD matches baseline."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, capture_output=True)
+        (repo / "file.py").write_text("line1\n")
+        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True)
+        baseline = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True
+        ).stdout.strip()
+        diff = get_git_diff(repo, baseline)
+        assert diff.strip() == ""
+
+
+class TestRunValidationChecksWeight:
+    def test_weight_propagated(self):
+        checks = [
+            ValidationCheck(name="heavy", command="echo ok", timeout_seconds=10, weight=3.0),
+            ValidationCheck(name="light", command="echo ok", timeout_seconds=10, weight=1.0),
+        ]
+        results = run_validation_checks(checks, cwd=None)
+        assert results[0].weight == 3.0
+        assert results[1].weight == 1.0
+
+    def test_weight_propagated_on_timeout(self):
+        checks = [
+            ValidationCheck(name="slow", command="sleep 60", timeout_seconds=1, weight=5.0),
+        ]
+        results = run_validation_checks(checks, cwd=None)
+        assert results[0].weight == 5.0
+        assert results[0].passed is False

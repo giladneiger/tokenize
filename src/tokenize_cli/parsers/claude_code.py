@@ -16,7 +16,7 @@ class ClaudeCodeParser(TokenParser):
         Total output tokens:   45,000
     """
 
-    tool_name = "claude-code"
+    methodology_name = "claude-code"
 
     _TOTAL_INPUT_RE = re.compile(r"Total input tokens:\s+([\d,]+)")
     _TOTAL_OUTPUT_RE = re.compile(r"Total output tokens:\s+([\d,]+)")

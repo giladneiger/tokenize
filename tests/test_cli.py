@@ -63,7 +63,7 @@ class TestRunRecord:
                 "--db", str(db_path),
                 "--suite", "test-suite",
                 "--task", "task-1",
-                "--tool", "claude-code",
+                "--methodology", "claude-code",
                 "--log-file", str(log_file),
                 "--lines-changed", "42",
             ],
@@ -88,7 +88,7 @@ class TestRunRecord:
                 "--db", str(db_path),
                 "--suite", "test-suite",
                 "--task", "task-1",
-                "--tool", "generic-tool",
+                "--methodology", "generic-tool",
                 "--input-tokens", "8000",
                 "--output-tokens", "4000",
                 "--lines-changed", "30",
@@ -113,7 +113,7 @@ class TestRunRecord:
                 "--db", str(db_path),
                 "--suite", "test-suite",
                 "--task", "task-1",
-                "--tool", "generic-tool",
+                "--methodology", "generic-tool",
                 "--input-tokens", "8000",
                 "--output-tokens", "4000",
                 "--lines-changed", "30",
@@ -131,10 +131,60 @@ class TestRunRecord:
         assert runs[0].validation_results[1].passed is False
         assert runs[0].completion_score == pytest.approx(0.5)
 
+    def test_record_with_judge_scores(self, cli_runner: CliRunner, tmp_path: Path):
+        """Test recording a run with all three judge score flags."""
+        db_path = tmp_path / "test.db"
+
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "record",
+                "--db", str(db_path),
+                "--suite", "test-suite",
+                "--task", "task-1",
+                "--methodology", "test-method",
+                "--input-tokens", "5000",
+                "--output-tokens", "3000",
+                "--lines-changed", "20",
+                "--judge-completeness", "8.0",
+                "--judge-correctness", "9.0",
+                "--judge-code-quality", "7.5",
+            ],
+        )
+        assert result.exit_code == 0
+
+        db = Database(db_path)
+        runs = db.list_runs()
+        assert len(runs) == 1
+        assert runs[0].judge_scores is not None
+        assert runs[0].judge_scores.completeness == 8.0
+        assert runs[0].judge_scores.correctness == 9.0
+        assert runs[0].judge_scores.code_quality == 7.5
+
+    def test_record_partial_judge_scores_rejected(self, cli_runner: CliRunner, tmp_path: Path):
+        """Only providing some judge scores should fail."""
+        db_path = tmp_path / "test.db"
+
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "record",
+                "--db", str(db_path),
+                "--suite", "test-suite",
+                "--task", "task-1",
+                "--methodology", "test-method",
+                "--input-tokens", "5000",
+                "--output-tokens", "3000",
+                "--lines-changed", "20",
+                "--judge-completeness", "8.0",
+            ],
+        )
+        assert result.exit_code != 0
+
 
 class TestRunExecute:
-    def test_execute_with_echo_tool(self, cli_runner: CliRunner, tmp_path: Path):
-        """Test the automated execute flow with a simple echo-based 'tool'."""
+    def test_execute_with_echo_methodology(self, cli_runner: CliRunner, tmp_path: Path):
+        """Test the automated execute flow with a simple echo-based 'methodology'."""
         db_path = tmp_path / "test.db"
         suite_file = tmp_path / "suite.yaml"
         suite_file.write_text(
@@ -149,7 +199,7 @@ class TestRunExecute:
             "      - name: always-pass\n"
             "        command: 'true'\n"
             "        timeout_seconds: 10\n"
-            "    tool_commands:\n"
+            "    methodology_commands:\n"
             "      fake-tool: \"echo 'Total input tokens: 5,000' && echo 'Total output tokens: 2,000'\"\n"
         )
 
@@ -169,7 +219,7 @@ class TestRunExecute:
                 "--db", str(db_path),
                 "--suite-file", str(suite_file),
                 "--task", "task-1",
-                "--tool", "fake-tool",
+                "--methodology", "fake-tool",
                 "--repo", str(tmp_path),
                 "--parser", "claude-code",
             ],
@@ -186,10 +236,54 @@ class TestRunExecute:
         assert len(runs[0].validation_results) == 1
         assert runs[0].validation_results[0].passed is True
 
+    def test_execute_without_judge_command(self, cli_runner: CliRunner, tmp_path: Path):
+        """Verify execution works without --judge-command and judge_scores is None."""
+        db_path = tmp_path / "test.db"
+        suite_file = tmp_path / "suite.yaml"
+        suite_file.write_text(
+            "name: test-suite\n"
+            "description: Test suite\n"
+            "repo_url: https://github.com/example/repo\n"
+            "tasks:\n"
+            "  - id: task-1\n"
+            "    description: A test task\n"
+            "    spec: Do something\n"
+            "    validation_checks: []\n"
+            "    methodology_commands:\n"
+            "      fake-tool: \"echo 'Total input tokens: 5,000' && echo 'Total output tokens: 2,000'\"\n"
+        )
+
+        import subprocess
+        subprocess.run(["git", "init"], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, capture_output=True)
+        (tmp_path / "dummy.py").write_text("initial\n")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, capture_output=True)
+
+        result = cli_runner.invoke(
+            main,
+            [
+                "run", "execute",
+                "--db", str(db_path),
+                "--suite-file", str(suite_file),
+                "--task", "task-1",
+                "--methodology", "fake-tool",
+                "--repo", str(tmp_path),
+                "--parser", "claude-code",
+            ],
+        )
+        assert result.exit_code == 0, f"Failed: {result.output}"
+
+        db = Database(db_path)
+        runs = db.list_runs()
+        assert len(runs) == 1
+        assert runs[0].judge_scores is None
+
 
 class TestRunExecuteSuite:
     def test_execute_suite_runs_all_tasks(self, cli_runner: CliRunner, tmp_path: Path):
-        """Test that execute-suite runs every task in the suite for a given tool."""
+        """Test that execute-suite runs every task in the suite for a given methodology."""
         db_path = tmp_path / "test.db"
         suite_file = tmp_path / "suite.yaml"
         suite_file.write_text(
@@ -204,7 +298,7 @@ class TestRunExecuteSuite:
             "      - name: check-a\n"
             "        command: 'true'\n"
             "        timeout_seconds: 10\n"
-            "    tool_commands:\n"
+            "    methodology_commands:\n"
             "      fake-tool: \"echo 'Total input tokens: 3,000' && echo 'Total output tokens: 1,000'\"\n"
             "  - id: task-b\n"
             "    description: Second task\n"
@@ -213,7 +307,7 @@ class TestRunExecuteSuite:
             "      - name: check-b\n"
             "        command: 'true'\n"
             "        timeout_seconds: 10\n"
-            "    tool_commands:\n"
+            "    methodology_commands:\n"
             "      fake-tool: \"echo 'Total input tokens: 7,000' && echo 'Total output tokens: 4,000'\"\n"
         )
 
@@ -232,7 +326,7 @@ class TestRunExecuteSuite:
                 "run", "execute-suite",
                 "--db", str(db_path),
                 "--suite-file", str(suite_file),
-                "--tool", "fake-tool",
+                "--methodology", "fake-tool",
                 "--repo", str(tmp_path),
                 "--parser", "claude-code",
             ],
@@ -245,26 +339,26 @@ class TestRunExecuteSuite:
         task_ids = {r.task_id for r in runs}
         assert task_ids == {"task-a", "task-b"}
 
-    def test_execute_suite_skips_tasks_without_tool_command(self, cli_runner: CliRunner, tmp_path: Path):
-        """Tasks without a command for the given tool are skipped with a warning."""
+    def test_execute_suite_skips_tasks_without_methodology_command(self, cli_runner: CliRunner, tmp_path: Path):
+        """Tasks without a command for the given methodology are skipped with a warning."""
         db_path = tmp_path / "test.db"
         suite_file = tmp_path / "suite.yaml"
         suite_file.write_text(
             "name: mixed-suite\n"
-            "description: Suite with mixed tool support\n"
+            "description: Suite with mixed methodology support\n"
             "repo_url: https://github.com/example/repo\n"
             "tasks:\n"
             "  - id: task-supported\n"
-            "    description: Has tool command\n"
+            "    description: Has methodology command\n"
             "    spec: Do something\n"
             "    validation_checks: []\n"
-            "    tool_commands:\n"
+            "    methodology_commands:\n"
             "      fake-tool: \"echo 'Total input tokens: 5,000' && echo 'Total output tokens: 2,000'\"\n"
             "  - id: task-unsupported\n"
-            "    description: No tool command for fake-tool\n"
+            "    description: No methodology command for fake-tool\n"
             "    spec: Do something else\n"
             "    validation_checks: []\n"
-            "    tool_commands:\n"
+            "    methodology_commands:\n"
             "      other-tool: \"echo hello\"\n"
         )
 
@@ -282,7 +376,7 @@ class TestRunExecuteSuite:
                 "run", "execute-suite",
                 "--db", str(db_path),
                 "--suite-file", str(suite_file),
-                "--tool", "fake-tool",
+                "--methodology", "fake-tool",
                 "--repo", str(tmp_path),
                 "--parser", "claude-code",
             ],
@@ -304,7 +398,7 @@ class TestRunList:
                 RunRecord(
                     suite_name="suite-a",
                     task_id=f"task-{i}",
-                    tool_name="claude-code",
+                    methodology_name="claude-code",
                     token_usage=TokenUsage(input_tokens=1000 * (i + 1), output_tokens=500 * (i + 1)),
                     lines_changed=10 * (i + 1),
                     validation_results=[],
@@ -330,7 +424,7 @@ class TestRunList:
             RunRecord(
                 suite_name="suite-b",
                 task_id="task-other",
-                tool_name="aider",
+                methodology_name="aider",
                 token_usage=TokenUsage(input_tokens=5000, output_tokens=2000),
                 lines_changed=20,
                 validation_results=[],
@@ -365,7 +459,7 @@ class TestReport:
                 RunRecord(
                     suite_name="suite-a",
                     task_id=f"task-{i}",
-                    tool_name="claude-code",
+                    methodology_name="claude-code",
                     token_usage=TokenUsage(input_tokens=100_000, output_tokens=50_000),
                     lines_changed=100,
                     validation_results=[
@@ -384,7 +478,7 @@ class TestReport:
                 )
             )
 
-    def test_report_for_tool(self, cli_runner: CliRunner, tmp_path: Path):
+    def test_report_for_methodology(self, cli_runner: CliRunner, tmp_path: Path):
         db_path = tmp_path / "test.db"
         self._seed_runs(db_path)
 
@@ -393,7 +487,7 @@ class TestReport:
             [
                 "report", "scorecard",
                 "--db", str(db_path),
-                "--tool", "claude-code",
+                "--methodology", "claude-code",
                 "--input-price", "3.0",
                 "--output-price", "15.0",
             ],
@@ -410,7 +504,7 @@ class TestReport:
             [
                 "report", "scorecard",
                 "--db", str(db_path),
-                "--tool", "claude-code",
+                "--methodology", "claude-code",
                 "--input-price", "3.0",
                 "--output-price", "15.0",
                 "--format", "json",
@@ -418,19 +512,19 @@ class TestReport:
         )
         assert result.exit_code == 0
         parsed = json.loads(result.output)
-        assert parsed["tool_name"] == "claude-code"
+        assert parsed["methodology_name"] == "claude-code"
         assert parsed["scorecard"]["total_runs"] == 3
 
     def test_report_compare(self, cli_runner: CliRunner, tmp_path: Path):
         db_path = tmp_path / "test.db"
         self._seed_runs(db_path)
-        # Add runs for a second tool
+        # Add runs for a second methodology
         db = Database(db_path)
         db.save_run(
             RunRecord(
                 suite_name="suite-a",
                 task_id="task-0",
-                tool_name="aider",
+                methodology_name="aider",
                 token_usage=TokenUsage(input_tokens=200_000, output_tokens=100_000),
                 lines_changed=80,
                 validation_results=[
@@ -445,7 +539,7 @@ class TestReport:
             [
                 "report", "compare",
                 "--db", str(db_path),
-                "--tools", "claude-code,aider",
+                "--methodologies", "claude-code,aider",
                 "--input-price", "3.0",
                 "--output-price", "15.0",
             ],
@@ -468,7 +562,7 @@ class TestRunRecordBoundary:
                 "--db", str(db_path),
                 "--suite", "test-suite",
                 "--task", "task-1",
-                "--tool", "generic-tool",
+                "--methodology", "generic-tool",
                 "--lines-changed", "10",
             ],
         )
@@ -484,7 +578,7 @@ class TestRunRecordBoundary:
                 "--db", str(db_path),
                 "--suite", "test-suite",
                 "--task", "task-1",
-                "--tool", "generic-tool",
+                "--methodology", "generic-tool",
                 "--input-tokens", "5000",
                 "--lines-changed", "10",
             ],
@@ -501,7 +595,7 @@ class TestRunRecordBoundary:
                 "--db", str(db_path),
                 "--suite", "test-suite",
                 "--task", "task-1",
-                "--tool", "generic-tool",
+                "--methodology", "generic-tool",
                 "--input-tokens", "5000",
                 "--output-tokens", "3000",
                 "--lines-changed", "10",
@@ -520,7 +614,7 @@ class TestRunRecordBoundary:
                 "--db", str(db_path),
                 "--suite", "test-suite",
                 "--task", "task-1",
-                "--tool", "generic-tool",
+                "--methodology", "generic-tool",
                 "--input-tokens", "5000",
                 "--output-tokens", "3000",
                 "--lines-changed", "10",
@@ -539,7 +633,7 @@ class TestRunRecordBoundary:
                 "--db", str(db_path),
                 "--suite", "test-suite",
                 "--task", "task-1",
-                "--tool", "generic-tool",
+                "--methodology", "generic-tool",
                 "--input-tokens", "5000",
                 "--output-tokens", "3000",
                 "--lines-changed", "10",
@@ -553,7 +647,7 @@ class TestRunRecordBoundary:
 
 
 class TestRunExecuteBoundary:
-    """Test Plan Tests 26: CLI run execute rejects missing task ID and missing tool."""
+    """Test Plan Tests 26: CLI run execute rejects missing task ID and missing methodology."""
 
     def test_execute_rejects_nonexistent_task(self, cli_runner: CliRunner, tmp_path: Path):
         """--task with a task ID that doesn't exist in the suite."""
@@ -568,7 +662,7 @@ class TestRunExecuteBoundary:
             "    description: A task\n"
             "    spec: Do something\n"
             "    validation_checks: []\n"
-            "    tool_commands:\n"
+            "    methodology_commands:\n"
             "      fake-tool: \"echo hello\"\n"
         )
         repo = tmp_path / "repo"
@@ -588,7 +682,7 @@ class TestRunExecuteBoundary:
                 "--db", str(db_path),
                 "--suite-file", str(suite_file),
                 "--task", "nonexistent-task",
-                "--tool", "fake-tool",
+                "--methodology", "fake-tool",
                 "--repo", str(repo),
                 "--parser", "claude-code",
             ],
@@ -598,8 +692,8 @@ class TestRunExecuteBoundary:
         all_output = (result.output or "") + (result.stderr_bytes.decode() if result.stderr_bytes else "")
         assert "not found" in all_output.lower() or "nonexistent-task" in all_output.lower()
 
-    def test_execute_rejects_missing_tool_command(self, cli_runner: CliRunner, tmp_path: Path):
-        """Task has no tool_commands entry for the specified tool."""
+    def test_execute_rejects_missing_methodology_command(self, cli_runner: CliRunner, tmp_path: Path):
+        """Task has no methodology_commands entry for the specified methodology."""
         import subprocess
         suite_file = tmp_path / "suite.yaml"
         suite_file.write_text(
@@ -611,7 +705,7 @@ class TestRunExecuteBoundary:
             "    description: A task\n"
             "    spec: Do something\n"
             "    validation_checks: []\n"
-            "    tool_commands:\n"
+            "    methodology_commands:\n"
             "      other-tool: \"echo hello\"\n"
         )
         repo = tmp_path / "repo"
@@ -631,7 +725,7 @@ class TestRunExecuteBoundary:
                 "--db", str(db_path),
                 "--suite-file", str(suite_file),
                 "--task", "task-1",
-                "--tool", "missing-tool",
+                "--methodology", "missing-tool",
                 "--repo", str(repo),
                 "--parser", "claude-code",
             ],
@@ -639,7 +733,7 @@ class TestRunExecuteBoundary:
         assert result.exit_code != 0
 
     def test_execute_handles_parse_error_gracefully(self, cli_runner: CliRunner, tmp_path: Path):
-        """Tool output that doesn't contain expected token lines produces clean error."""
+        """Methodology output that doesn't contain expected token lines produces clean error."""
         import subprocess
         suite_file = tmp_path / "suite.yaml"
         suite_file.write_text(
@@ -651,7 +745,7 @@ class TestRunExecuteBoundary:
             "    description: A task\n"
             "    spec: Do something\n"
             "    validation_checks: []\n"
-            "    tool_commands:\n"
+            "    methodology_commands:\n"
             "      bad-tool: \"echo 'no token info here'\"\n"
         )
         repo = tmp_path / "repo"
@@ -671,7 +765,7 @@ class TestRunExecuteBoundary:
                 "--db", str(db_path),
                 "--suite-file", str(suite_file),
                 "--task", "task-1",
-                "--tool", "bad-tool",
+                "--methodology", "bad-tool",
                 "--repo", str(repo),
                 "--parser", "claude-code",
             ],
@@ -696,7 +790,7 @@ class TestRunExecuteBoundary:
             "    description: A task\n"
             "    spec: Do something\n"
             "    validation_checks: []\n"
-            "    tool_commands:\n"
+            "    methodology_commands:\n"
             "      fake-tool: \"echo 'Total input tokens: 5,000' && echo 'Total output tokens: 2,000'\"\n"
         )
         repo = tmp_path / "repo"
@@ -716,7 +810,7 @@ class TestRunExecuteBoundary:
                 "--db", str(db_path),
                 "--suite-file", str(suite_file),
                 "--task", "task-1",
-                "--tool", "fake-tool",
+                "--methodology", "fake-tool",
                 "--repo", str(repo),
                 "--parser", "claude-code",
                 "--phase", "planning:abc:def",
@@ -748,7 +842,7 @@ class TestReadOnlyCommandsDbPath:
             main, [
                 "report", "scorecard",
                 "--db", str(db_path),
-                "--tool", "claude-code",
+                "--methodology", "claude-code",
                 "--input-price", "3.0",
                 "--output-price", "15.0",
             ]
@@ -762,7 +856,7 @@ class TestReadOnlyCommandsDbPath:
             main, [
                 "report", "compare",
                 "--db", str(db_path),
-                "--tools", "claude-code,aider",
+                "--methodologies", "claude-code,aider",
                 "--input-price", "3.0",
                 "--output-price", "15.0",
             ]

@@ -14,14 +14,14 @@ from tokenize_cli.metrics import (
     compute_scorecard,
     Scorecard,
 )
-from tokenize_cli.models import RunRecord, TokenUsage, ValidationResult
+from tokenize_cli.models import RunRecord, TokenUsage, ValidationResult, JudgeScores
 
 
 def _make_record(**overrides) -> RunRecord:
     defaults = dict(
         suite_name="suite",
         task_id="task-1",
-        tool_name="claude-code",
+        methodology_name="claude-code",
         token_usage=TokenUsage(input_tokens=100_000, output_tokens=50_000),
         lines_changed=100,
         validation_results=[
@@ -230,13 +230,14 @@ class TestScorecard:
         )
         d = scorecard.to_dict()
         assert isinstance(d, dict)
-        # All 12 expected keys per test plan Test 37
+        # All 15 expected keys (12 existing + 3 judge)
         expected_keys = {
             "total_runs", "avg_total_tokens", "avg_input_tokens",
             "avg_output_tokens", "avg_completion_score", "avg_tokens_per_loc",
             "avg_efficiency_score", "avg_cost", "avg_fix_loop_overhead",
             "avg_planning_to_execution_ratio", "full_pass_rate",
             "avg_duration_seconds",
+            "avg_judge_completeness", "avg_judge_correctness", "avg_judge_code_quality",
         }
         assert set(d.keys()) == expected_keys
 
@@ -258,3 +259,38 @@ class TestScorecard:
             output_price_per_mtok=15.0,
         )
         assert scorecard.avg_duration_seconds is None
+
+    def test_scorecard_with_judge_scores(self):
+        r1 = _make_record(judge_scores=JudgeScores(8.0, 9.0, 7.0))
+        r2 = _make_record(judge_scores=JudgeScores(6.0, 7.0, 8.0))
+        scorecard = compute_scorecard(
+            [r1, r2],
+            input_price_per_mtok=3.0,
+            output_price_per_mtok=15.0,
+        )
+        assert scorecard.avg_judge_completeness == pytest.approx(7.0)
+        assert scorecard.avg_judge_correctness == pytest.approx(8.0)
+        assert scorecard.avg_judge_code_quality == pytest.approx(7.5)
+
+    def test_scorecard_no_judge_scores(self):
+        r1 = _make_record()  # no judge_scores
+        scorecard = compute_scorecard(
+            [r1],
+            input_price_per_mtok=3.0,
+            output_price_per_mtok=15.0,
+        )
+        assert scorecard.avg_judge_completeness is None
+        assert scorecard.avg_judge_correctness is None
+        assert scorecard.avg_judge_code_quality is None
+
+    def test_scorecard_mixed_judge_scores(self):
+        """Some runs have judge scores, some don't."""
+        r1 = _make_record(judge_scores=JudgeScores(8.0, 9.0, 7.0))
+        r2 = _make_record()  # no judge_scores
+        scorecard = compute_scorecard(
+            [r1, r2],
+            input_price_per_mtok=3.0,
+            output_price_per_mtok=15.0,
+        )
+        # Average only over runs that have scores
+        assert scorecard.avg_judge_completeness == pytest.approx(8.0)

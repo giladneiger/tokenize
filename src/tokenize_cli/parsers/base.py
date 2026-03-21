@@ -8,22 +8,22 @@ from tokenize_cli.models import TokenUsage
 
 
 class TokenParser(ABC):
-    """Abstract base class for tool-specific token parsers.
+    """Abstract base class for methodology-specific token parsers.
 
     Each parser knows how to extract total token usage from a specific
-    AI coding tool's output. Phase-level breakdowns are not part of the
+    AI coding methodology's output. Phase-level breakdowns are not part of the
     parser interface — they are supplied manually via the CLI because
-    tools do not emit structured phase markers.
+    methodologies do not emit structured phase markers.
     """
 
-    tool_name: str  # Must be set by subclasses
+    methodology_name: str  # Must be set by subclasses
 
     @abstractmethod
     def parse(self, log_text: str) -> TokenUsage:
-        """Parse total token usage from tool output.
+        """Parse total token usage from methodology output.
 
         Args:
-            log_text: The raw text output from the tool's session.
+            log_text: The raw text output from the methodology's session.
 
         Returns:
             TokenUsage with input and output token counts.

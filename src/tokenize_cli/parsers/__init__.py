@@ -9,32 +9,32 @@ from tokenize_cli.parsers.claude_code import ClaudeCodeParser
 
 
 class ParserRegistry:
-    """Registry of available token parsers, keyed by tool name."""
+    """Registry of available token parsers, keyed by methodology name."""
 
     _registry: dict[str, Type[TokenParser]] = {}
 
     @classmethod
     def register(cls, parser_class: Type[TokenParser]) -> None:
-        """Register a parser class by its tool_name."""
-        cls._registry[parser_class.tool_name] = parser_class
+        """Register a parser class by its methodology_name."""
+        cls._registry[parser_class.methodology_name] = parser_class
 
     @classmethod
-    def get(cls, tool_name: str) -> TokenParser:
-        """Get an instantiated parser for the given tool.
+    def get(cls, methodology_name: str) -> TokenParser:
+        """Get an instantiated parser for the given methodology.
 
         Raises:
-            KeyError: If no parser is registered for the tool name.
+            KeyError: If no parser is registered for the methodology name.
         """
-        if tool_name not in cls._registry:
+        if methodology_name not in cls._registry:
             raise KeyError(
-                f"No parser registered for tool '{tool_name}'. "
+                f"No parser registered for methodology '{methodology_name}'. "
                 f"Available: {list(cls._registry.keys())}"
             )
-        return cls._registry[tool_name]()
+        return cls._registry[methodology_name]()
 
     @classmethod
     def list_available(cls) -> list[str]:
-        """List all registered tool names."""
+        """List all registered methodology names."""
         return sorted(cls._registry.keys())
 
 
