@@ -235,8 +235,8 @@ class TestExecuteMethodology:
                 timeout_seconds=1,
             )
 
-    def test_execute_captures_stderr_in_output(self, tmp_path: Path):
-        """Test that stderr is included in the captured output."""
+    def test_execute_captures_stderr_separately(self, tmp_path: Path):
+        """Test that stdout and stderr are captured separately."""
         task = TaskDefinition(
             id="task-1",
             description="Test task",
@@ -251,7 +251,7 @@ class TestExecuteMethodology:
             timeout_seconds=10,
         )
         assert "stdout msg" in result.output
-        assert "stderr msg" in result.output
+        assert "stderr msg" in result.stderr
 
 
 class TestRecordRun:

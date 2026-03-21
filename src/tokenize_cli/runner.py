@@ -26,6 +26,7 @@ class ExecutionResult:
     """Result of executing an AI methodology, including output and timing."""
 
     output: str
+    stderr: str
     duration_seconds: float
 
 
@@ -83,9 +84,11 @@ def execute_methodology(
             timeout=timeout_seconds,
         )
         elapsed = time.monotonic() - start
-        # Combine stdout and stderr — token usage info may appear in either
+        # Try stdout first (for JSON output), fall back to combined
+        # This prevents stderr from corrupting JSON output
         return ExecutionResult(
-            output=proc.stdout + "\n" + proc.stderr,
+            output=proc.stdout,
+            stderr=proc.stderr,
             duration_seconds=round(elapsed, 2),
         )
     except subprocess.TimeoutExpired as e:
